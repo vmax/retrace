@@ -20,7 +20,7 @@ from textual.widgets import DataTable, Footer, Input, Static
 
 from .. import actions, query, sessions, storage
 from ..query import ROLE_CYCLE
-from .screens import ConfirmDelete, RenameSession, TextScreen
+from .screens import ActionMenu, ConfirmDelete, RenameSession, TextScreen
 
 #: Typing pause before a query runs. Queries are 3-35ms in-process, so this is
 #: about not querying on every single keypress, not about hiding latency.
@@ -42,10 +42,12 @@ HELP = """\
   f1              this help
 
 [b]Acting on the selection[/b]
+  ctrl+p          action menu: one letter each — r read, s summarise,
+                  l label, p print, d delete
   ctrl+s          read the whole session in $PAGER, positioned on the hit
   alt+s           summarise the session with claude/codex
   ctrl+r          label the session (stored by retrace; the transcript is not touched)
-  f8              delete the session (confirms first)
+  f8              delete the session (confirms first) — or ctrl+p d
   ctrl+o          print the selected message to stdout and quit
 
 [b]In the search box[/b]
@@ -70,6 +72,9 @@ HELP = """\
 
 class RetraceApp(App):
     TITLE = "retrace"
+    # ctrl+p is ours: the action menu. Textual's palette offers theme switching
+    # and screenshots, not anything you can do to a session.
+    ENABLE_COMMAND_PALETTE = False
 
     CSS = """
     Screen { layers: base overlay; }
@@ -85,6 +90,8 @@ class RetraceApp(App):
         padding: 1 2; background: $surface; border: thick $primary;
     }
     #dialog-title { text-style: bold; margin-bottom: 1; }
+    #dialog.menu { width: 60; }
+    #menu { height: auto; max-height: 12; margin-top: 1; border: none; }
     #dialog-buttons { height: auto; margin-top: 1; }
     #dialog-buttons Button { margin-right: 1; }
     #text-body { height: 1fr; max-height: 30; margin: 1 0; }
@@ -96,6 +103,10 @@ class RetraceApp(App):
     # reaches a dialog. Screen bindings already win over App bindings, which is
     # exactly the behaviour the dialogs need.
     BINDINGS = [
+        # ctrl+p: one key that reaches every session action, with plain letters
+        # inside the menu. Not owned by Input, and a plain ctrl chord - no F-key
+        # (fn on a laptop) and no Option-as-Meta terminal setting needed.
+        Binding("ctrl+p", "actions", "actions"),
         Binding("ctrl+s", "pager", "read"),
         Binding("alt+s", "summarize", "sum"),
         Binding("ctrl+r", "rename", "label"),
@@ -103,7 +114,8 @@ class RetraceApp(App):
         # delete-right), so the focused search box would swallow them before the
         # app saw them - and ctrl+x also sits next to alt+x, "filter to codex",
         # which is a bad neighbour for a delete key.
-        Binding("f8", "delete", "delete"),
+        # Kept for muscle memory, but off the footer: ctrl+p d is the way in.
+        Binding("f8", "delete", "delete", show=False),
         # print and clear are in the help and the status line; the footer is a
         # fixed list that truncates, so only what fits goes in it
         Binding("ctrl+o", "print_message", "print", show=False),
@@ -569,6 +581,21 @@ class RetraceApp(App):
         # Resume replaces this process, so it has to happen after the app has
         # released the terminal: hand it back to the caller.
         self.exit(("resume", r))
+
+    def action_actions(self) -> None:
+        r = self.current_session()
+        if r is None:
+            row = self.current()
+            if row is not None and row["kind"] == "project":
+                self.notify("a folder has no actions: enter opens it")
+            return
+
+        def done(action: str | None) -> None:
+            # after the menu is gone, so a suspend or another modal starts clean
+            if action:
+                self.call_after_refresh(self.run_action, action)
+
+        self.push_screen(ActionMenu(r), done)
 
     def action_print_message(self) -> None:
         row = self.current()

@@ -12,6 +12,7 @@ import pytest
 
 from retrace import actions, query, sessions
 from retrace.tui.app import RetraceApp, highlight, message_style, run_app, short_project
+from retrace.tui.screens import ActionMenu, ConfirmDelete, RenameSession
 
 
 def text_of(widget) -> str:
@@ -522,6 +523,57 @@ async def test_f8_purge_deletes_the_file(indexed):
     assert not os.path.exists(path)
     from retrace import storage
     assert storage.fts_integrity_ok(indexed)
+
+
+async def test_ctrl_p_menu_delete_confirms_then_purges(indexed):
+    """ctrl+p d reaches the same confirmation as f8 - the menu is a route to the
+    action, never a way around its dialog."""
+    path = sessions.session_paths(indexed, "codex-real-id")[0]
+    app = app_for(indexed)
+    async with app.run_test() as pilot:
+        await settle(pilot)
+        await pilot.press("ctrl+p")
+        await pilot.pause()
+        assert isinstance(app.screen, ActionMenu)
+        await pilot.press("d")
+        await settle(pilot)
+        assert isinstance(app.screen, ConfirmDelete)
+        assert os.path.exists(path)
+        await pilot.press("y")
+        await settle(pilot)
+    assert not os.path.exists(path)
+
+
+async def test_ctrl_p_menu_escape_does_nothing(indexed):
+    app = app_for(indexed)
+    async with app.run_test() as pilot:
+        await settle(pilot)
+        await pilot.press("ctrl+p")
+        await pilot.pause()
+        await pilot.press("escape")
+        await settle(pilot)
+        assert len(app.screen_stack) == 1
+        assert app.query_one("#q").value == ""
+
+
+async def test_ctrl_p_menu_arrows_and_enter(indexed):
+    """The list is navigable too: down to 'label it', enter opens the rename."""
+    app = app_for(indexed)
+    async with app.run_test() as pilot:
+        await settle(pilot)
+        await pilot.press("ctrl+p")
+        await pilot.pause()
+        for _ in range(3):
+            await pilot.press("down")
+        await pilot.press("enter")
+        await settle(pilot)
+        assert isinstance(app.screen, RenameSession)
+
+
+def test_menu_actions_exist():
+    from retrace.tui.screens import MENU
+    for _, action, _ in MENU:
+        assert hasattr(RetraceApp, f"action_{action}"), action
 
 
 async def test_delete_is_not_next_to_a_filter_key(indexed):

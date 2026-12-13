@@ -79,10 +79,11 @@ treated as a prefix, so results appear while you type.
 | key | action |
 |---|---|
 | <kbd>Enter</kbd> | resume the session (on a folder row: descend into it) |
+| <kbd>Ctrl</kbd>+<kbd>P</kbd> | action menu: <kbd>R</kbd> read, <kbd>S</kbd> summarise, <kbd>L</kbd> label, <kbd>P</kbd> print, <kbd>D</kbd> delete |
 | <kbd>Ctrl</kbd>+<kbd>S</kbd> | read the whole session in `$PAGER`, positioned on the hit |
 | <kbd>Alt</kbd>+<kbd>S</kbd> | summarise it with claude/codex |
 | <kbd>Ctrl</kbd>+<kbd>R</kbd> | rename (label) the session |
-| <kbd>F8</kbd> | delete the session (confirmation dialog) |
+| <kbd>Ctrl</kbd>+<kbd>P</kbd> <kbd>D</kbd> or <kbd>F8</kbd> | delete the session (confirmation dialog) |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | print the selected message and exit |
 | <kbd>Alt</kbd>+<kbd>P</kbd> | switch between folder and session level |
 | <kbd>Alt</kbd>+<kbd>A</kbd> / <kbd>Alt</kbd>+<kbd>C</kbd> / <kbd>Alt</kbd>+<kbd>X</kbd> | source: all / claude / codex |
@@ -100,10 +101,12 @@ The search box is a text field, so it owns the editing keys:
 <kbd>Ctrl</kbd>+<kbd>Q</kbd>. <kbd>Escape</kbd> clears; it never exits, because
 it is the key you hit reflexively after a mistyped search.
 
-Delete is <kbd>F8</kbd>: <kbd>Ctrl</kbd>+<kbd>X</kbd> and
+Delete has no single-chord key of its own: <kbd>Ctrl</kbd>+<kbd>X</kbd> and
 <kbd>Ctrl</kbd>+<kbd>D</kbd> are both text-editing keys the search box consumes
 first, and <kbd>Ctrl</kbd>+<kbd>X</kbd> would also sit next to "filter to codex",
-which is a bad neighbour for a delete key.
+which is a bad neighbour for a delete key. It lives in the
+<kbd>Ctrl</kbd>+<kbd>P</kbd> menu instead, where nothing is being typed and
+plain letters are free; <kbd>F8</kbd> still works.
 
 ## Addressing a session
 

@@ -10,7 +10,8 @@ from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, Static
+from textual.widgets import Button, Input, Label, OptionList, Static
+from textual.widgets.option_list import Option
 
 
 class ConfirmDelete(ModalScreen[str | None]):
@@ -117,3 +118,58 @@ class TextScreen(ModalScreen[str | None]):
 
     def action_label(self) -> None:
         self.dismiss(self.body if self.offer_label else None)
+
+
+#: (key, action, label). The key is the hotkey inside the menu, and the action is
+#: the RetraceApp action it runs, so the menu cannot drift from the bindings: it
+#: is a second way to reach them, not a second implementation.
+MENU = [
+    ("enter", "activate", "resume the session"),
+    ("r", "pager", "read it in $PAGER"),
+    ("s", "summarize", "summarise with claude/codex"),
+    ("l", "rename", "label it"),
+    ("p", "print_message", "print the message and quit"),
+    ("d", "delete", "delete… (confirms first)"),
+]
+
+
+class ActionMenu(ModalScreen[str | None]):
+    """Everything you can do to the selected session, one letter each.
+
+    Exists because the direct keys are scattered across ctrl/alt/f-keys - the
+    search box owns most of the convenient ones - and an F-key on a laptop
+    keyboard is a two-hand chord. Inside the menu nothing is typing, so plain
+    letters are free.
+    """
+
+    BINDINGS = [Binding("escape,q", "cancel", "cancel")] + [
+        Binding(key, f"pick('{action}')", label, show=False)
+        for key, action, label in MENU if key != "enter"
+    ]
+
+    def __init__(self, row: dict):
+        super().__init__()
+        self.row = row
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="dialog", classes="menu"):
+            yield Label("Actions", id="dialog-title")
+            yield Static(f"[b]{self.row['title'][:100]}[/b]")
+            yield Static(f"[dim]{self.row['source']}  {self.row['session']}[/]")
+            yield OptionList(
+                *[Option(f"[b]{'⏎' if key == 'enter' else key}[/b]  {label}", id=action)
+                  for key, action, label in MENU],
+                id="menu",
+            )
+
+    def on_mount(self) -> None:
+        self.query_one("#menu", OptionList).focus()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(event.option.id)
+
+    def action_pick(self, action: str) -> None:
+        self.dismiss(action)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)

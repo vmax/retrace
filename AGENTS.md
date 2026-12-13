@@ -226,9 +226,13 @@ are reachable" was a real bug. Any truncation is reported in the status line
   `ctrl+c` is Input's copy while the search box has focus, so it does not quit
   either — which is worth documenting rather than "fixing".
 - **Don't bind keys `Input` owns** — `ctrl+a/c/d/e/k/u/v/w/x`, `delete`, arrows.
-  A focused search box eats them first. That is why delete is `f8` and help is
-  `f1` (`?` is a character someone may want to search for). A test cross-checks
-  `RetraceApp.BINDINGS` against `Input.BINDINGS`.
+  A focused search box eats them first. That is why delete lives in the
+  `ctrl+p` action menu (plain letters are free there, nothing is being typed;
+  `f8` stays as a hidden alias) and help is `f1` (`?` is a character someone may
+  want to search for). A test cross-checks `RetraceApp.BINDINGS` against
+  `Input.BINDINGS`. `ctrl+p` is free only because `ENABLE_COMMAND_PALETTE` is off.
+- **The action menu calls the app's own actions** (`screens.MENU` maps letter →
+  action name). Add an action there, not a parallel implementation.
 - **Resume happens after the app exits.** `os.execvp` replaces the process; doing
   it while Textual owns the terminal leaves raw mode behind. The app returns
   `("resume", row)` and `run_app` acts on it. Same for `("print", text)`.
