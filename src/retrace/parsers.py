@@ -231,6 +231,40 @@ _AGY_META_TAG_RE = re.compile(
     r"</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|MEMORY)>",
     re.DOTALL,
 )
+_T3_WRAPPER_TAG_RE = re.compile(
+    r"<(?:t3_code_instructions|runtime_info)>.*?"
+    r"(?:</(?:t3_code_instructions|runtime_info)>|\Z)",
+    re.DOTALL,
+)
+_T3_USER_REQ_RE = re.compile(
+    r"<user_request>\s*(.*?)\s*</user_request>", re.DOTALL
+)
+_AGY_BOILERPLATE_TITLE_RE = re.compile(
+    r"\bt3\s+code\s+interaction\s+mode\b", re.IGNORECASE
+)
+
+
+def _strip_t3_wrappers(text: str) -> str:
+    """Remove T3 Code's ACP prompt wrappers around the user's message.
+
+    T3 Code drives ``agy acp`` by wrapping prompts in
+    ``<t3_code_instructions>``, ``<user_request>``, and ``<runtime_info>``
+    inside Antigravity's ``<USER_REQUEST>``. Stripping them keeps ~3.5KB of
+    repeated harness boilerplate out of FTS5 and lets the real prompt appear
+    in titles and previews.
+    """
+    if not text or "<" not in text:
+        return text
+    had_t3 = "<t3_code_instructions>" in text or "<runtime_info>" in text
+    cleaned = _T3_WRAPPER_TAG_RE.sub("", text).strip()
+    if had_t3 and "<user_request>" in cleaned:
+        reqs = [m.strip() for m in _T3_USER_REQ_RE.findall(cleaned) if m.strip()]
+        if reqs:
+            return "\n\n".join(reqs)
+    m = _T3_USER_REQ_RE.fullmatch(cleaned)
+    if m:
+        return m.group(1).strip()
+    return _EXCESS_BLANKS_RE.sub("\n\n", cleaned).strip()
 
 
 def _unwrap_agy_user(text: str) -> str:
@@ -243,10 +277,15 @@ def _unwrap_agy_user(text: str) -> str:
     markup (it starts with ``<``).
     """
     if "<USER_REQUEST>" in text:
-        reqs = [m.strip() for m in _AGY_USER_REQ_RE.findall(text) if m.strip()]
-        if reqs:
+        raw_reqs = _AGY_USER_REQ_RE.findall(text)
+        if raw_reqs:
+            reqs = [
+                cleaned
+                for m in raw_reqs
+                if (cleaned := _strip_t3_wrappers(m.strip()))
+            ]
             return "\n\n".join(reqs)
-    return _AGY_META_TAG_RE.sub("", text).strip()
+    return _strip_t3_wrappers(_AGY_META_TAG_RE.sub("", text).strip())
 
 
 def parse_agy(obj: dict, fallback_session: str, include_tools: bool = False):
@@ -570,6 +609,12 @@ def agy_summaries(path: Path) -> dict[str, dict]:
                 continue
             title = as_text(rec.get("title"), 200)
             title = title.strip() or None if title else None
+            if title and _AGY_BOILERPLATE_TITLE_RE.search(title):
+                # Antigravity's auto-titler reads T3 Code's injected
+                # `## T3 Code interaction mode:` preamble and labels every ACP
+                # thread "Configure T3 Code interaction mode". Drop it so
+                # retrace falls back to the user's real opening message.
+                title = None
             project = _first_workspace(rec.get("workspace_uris"))
             parent = as_text(rec.get("parent_conversation_id"), 80)
             parent = parent.strip() or None if parent else None

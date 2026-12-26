@@ -81,13 +81,52 @@ def db_path() -> Path:
     return Path(env("DB") or Path.home() / ".cache" / "retrace" / "index.db")
 
 
+def _t3_agy_roots() -> list[Path]:
+    """Antigravity ACP brains managed by T3 Code.
+
+    T3 Code runs ``agy acp`` with an isolated ``--gemini-dir`` under
+    ``~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/brain``
+    rather than ``~/.gemini/antigravity-cli/brain``. Only existing directories
+    are returned so users without T3 Code never see bogus missing-root warnings.
+    """
+    base = Path.home() / ".t3" / "userdata" / "providers" / "antigravity"
+    if not base.is_dir():
+        return []
+    return sorted(p for p in base.glob("*/antigravity-acp/brain") if p.is_dir())
+
+
+def agy_roots() -> list[Path]:
+    """All Antigravity transcript roots, in a stable order.
+
+    ``RETRACE_AGY_ROOT`` accepts a single path or an ``os.pathsep``-separated
+    list and replaces default discovery completely (keeping tests and custom
+    setups isolated from ``~/.t3``).
+    """
+    override = env("AGY_ROOT")
+    if override:
+        parts = [Path(p) for p in override.split(os.pathsep) if p]
+        if parts:
+            return parts
+    primary = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+    extra = _t3_agy_roots()
+    out: list[Path] = []
+    if primary.is_dir() or not extra:
+        out.append(primary)
+    for p in extra:
+        if p not in out:
+            out.append(p)
+    return out
+
+
 def roots() -> list[tuple[str, Path]]:
     """``[(source, root)]`` in a stable order."""
-    return [
+    out: list[tuple[str, Path]] = [
         ("claude", Path(env("CLAUDE_ROOT") or Path.home() / ".claude" / "projects")),
         ("codex", Path(env("CODEX_ROOT") or Path.home() / ".codex" / "sessions")),
-        ("agy", Path(env("AGY_ROOT") or Path.home() / ".gemini" / "antigravity-cli" / "brain")),
     ]
+    for r in agy_roots():
+        out.append(("agy", r))
+    return out
 
 
 def codex_index_path() -> Path:
@@ -102,24 +141,62 @@ def codex_index_path() -> Path:
     return dict(roots())["codex"].parent / "session_index.jsonl"
 
 
-def agy_summaries_path() -> Path:
+def agy_summaries_path(root: Path | None = None) -> Path:
     """Antigravity's summary database: titles, workspace URIs, parent ids.
 
     Sits beside the ``brain`` directory rather than inside it, like Codex's
     ``session_index.jsonl``.
     """
-    override = env("AGY_SUMMARIES")
-    if override:
-        return Path(override)
-    return dict(roots())["agy"].parent / "conversation_summaries.db"
+    if root is None:
+        override = env("AGY_SUMMARIES")
+        if override:
+            return Path(override)
+        return agy_roots()[0].parent / "conversation_summaries.db"
+    return root.parent / "conversation_summaries.db"
 
 
-def agy_history_path() -> Path:
+def agy_history_path(root: Path | None = None) -> Path:
     """Antigravity's prompt history: fallback source of conversation workspaces."""
-    override = env("AGY_HISTORY")
-    if override:
-        return Path(override)
-    return dict(roots())["agy"].parent / "history.jsonl"
+    if root is None:
+        override = env("AGY_HISTORY")
+        if override:
+            return Path(override)
+        return agy_roots()[0].parent / "history.jsonl"
+    return root.parent / "history.jsonl"
+
+
+def agy_meta_sources(
+    agy_brain_roots: list[Path] | None = None,
+) -> list[tuple[Path, Path]]:
+    """``[(summaries_db, history_jsonl)]`` for every Antigravity root.
+
+    ``RETRACE_AGY_SUMMARIES`` / ``RETRACE_AGY_HISTORY`` override the primary
+    (first) root; additional roots (such as T3 Code's ``antigravity-acp``
+    providers) read the sibling files beside their own ``brain`` directory.
+    """
+    brain_roots = agy_roots() if agy_brain_roots is None else list(agy_brain_roots)
+    if not brain_roots:
+        return []
+    out: list[tuple[Path, Path]] = []
+    seen: set[tuple[Path, Path]] = set()
+    sum_override = env("AGY_SUMMARIES")
+    hist_override = env("AGY_HISTORY")
+    for i, root in enumerate(brain_roots):
+        sdb = (
+            Path(sum_override)
+            if i == 0 and sum_override
+            else root.parent / "conversation_summaries.db"
+        )
+        hist = (
+            Path(hist_override)
+            if i == 0 and hist_override
+            else root.parent / "history.jsonl"
+        )
+        pair = (sdb, hist)
+        if pair not in seen:
+            seen.add(pair)
+            out.append(pair)
+    return out
 
 
 def no_auto_index() -> bool:

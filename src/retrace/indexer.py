@@ -73,23 +73,39 @@ def _file_stamp(path: Path) -> str:
         return "-"
 
 
-def _agy_meta_stamp() -> str:
+def _agy_meta_stamp(agy_brain_roots: list[Path] | None = None) -> str:
     # Include the WAL file: SQLite in WAL mode updates `-wal` without touching
     # the main db file's size or mtime until a checkpoint runs.
-    sdb = config.agy_summaries_path()
-    wal = sdb.with_name(sdb.name + "-wal")
-    hist = config.agy_history_path()
-    return f"{_file_stamp(sdb)}|{_file_stamp(wal)}|{_file_stamp(hist)}"
+    sources = config.agy_meta_sources(agy_brain_roots)
+    if not sources:
+        return ""
+    parts = []
+    for sdb, hist in sources:
+        wal = sdb.with_name(sdb.name + "-wal")
+        parts.append(f"{sdb}={_file_stamp(sdb)}|{_file_stamp(wal)}|{_file_stamp(hist)}")
+    return ";".join(parts)
 
 
-def _load_agy_meta() -> dict[str, dict]:
-    out = agy_summaries(config.agy_summaries_path())
-    for cid, ws in agy_history_workspaces(config.agy_history_path()).items():
-        rec = out.get(cid)
-        if rec is None:
-            out[cid] = {"title": None, "project": ws, "parent": None}
-        elif not rec.get("project"):
-            rec["project"] = ws
+def _load_agy_meta(agy_brain_roots: list[Path] | None = None) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for sdb, hist in config.agy_meta_sources(agy_brain_roots):
+        for cid, info in agy_summaries(sdb).items():
+            rec = out.get(cid)
+            if rec is None:
+                out[cid] = dict(info)
+            else:
+                if not rec.get("title") and info.get("title"):
+                    rec["title"] = info["title"]
+                if not rec.get("project") and info.get("project"):
+                    rec["project"] = info["project"]
+                if not rec.get("parent") and info.get("parent"):
+                    rec["parent"] = info["parent"]
+        for cid, ws in agy_history_workspaces(hist).items():
+            rec = out.get(cid)
+            if rec is None:
+                out[cid] = {"title": None, "project": ws, "parent": None}
+            elif not rec.get("project"):
+                rec["project"] = ws
     return out
 
 
@@ -108,16 +124,19 @@ def index(db: sqlite3.Connection, include_tools: bool = False, roots=None) -> Re
         rep.rebuilt = True
     skip = excluded_paths(db)
 
+    active_roots = list(roots) if roots is not None else config.roots()
+    agy_brain_roots = [r for s, r in active_roots if s == "agy"]
+
     agy_meta: dict[str, dict] | None = None
     agy_named = 0
 
     def get_agy_meta() -> dict[str, dict]:
         nonlocal agy_meta
         if agy_meta is None:
-            agy_meta = _load_agy_meta()
+            agy_meta = _load_agy_meta(agy_brain_roots)
         return agy_meta
 
-    for source, root in roots if roots is not None else config.roots():
+    for source, root in active_roots:
         if not root.is_dir():
             rep.missing_roots.append((source, root))
             continue
@@ -183,14 +202,20 @@ def index(db: sqlite3.Connection, include_tools: bool = False, roots=None) -> Re
                 storage.delete_messages(db, "path=?", (str(path),))
         db.commit()
 
-    rep.named = sync_codex_names(db) + agy_named + sync_agy_meta(db, agy_meta)
+    rep.named = (
+        sync_codex_names(db)
+        + agy_named
+        + sync_agy_meta(db, agy_meta, agy_brain_roots)
+    )
     storage.meta_set(db, "include_tools", "1" if include_tools else "0")
     db.commit()
     return rep
 
 
 def sync_agy_meta(
-    db: sqlite3.Connection, preloaded: dict[str, dict] | None = None
+    db: sqlite3.Connection,
+    preloaded: dict[str, dict] | None = None,
+    agy_brain_roots: list[Path] | None = None,
 ) -> int:
     """Sync Antigravity titles and workspaces from ``conversation_summaries.db``.
 
@@ -198,14 +223,14 @@ def sync_agy_meta(
     workspace URIs outside the JSONL transcript. Re-reading only when the db,
     its WAL, or ``history.jsonl`` changes keeps no-op passes cheap.
     """
-    stamp = _agy_meta_stamp()
-    if stamp == "-|-|-":
+    stamp = _agy_meta_stamp(agy_brain_roots)
+    if not stamp or all(p.endswith("=-|-|-") for p in stamp.split(";")):
         return 0
     if storage.meta_get(db, "agy_meta_stamp") == stamp:
         return 0
     storage.meta_set(db, "agy_meta_stamp", stamp)
 
-    meta_map = preloaded if preloaded is not None else _load_agy_meta()
+    meta_map = preloaded if preloaded is not None else _load_agy_meta(agy_brain_roots)
     if not meta_map:
         return 0
     rows = db.execute(

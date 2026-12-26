@@ -172,6 +172,34 @@ def test_agy_user_plain_content_and_metadata_strip():
     assert got["role"] == "user" and got["text"] == "plain message"
 
 
+def test_agy_user_strips_t3_code_wrappers_and_unwraps_user_request():
+    t3_body = (
+        "<t3_code_instructions>\n## T3 Code interaction mode: Default\n"
+        "Prefer making reasonable assumptions.\n</t3_code_instructions>\n\n"
+        "<user_request>\nExplain the difference between Codex and Claude\n</user_request>"
+        "<runtime_info>You are running in T3 Code through Antigravity.</runtime_info>"
+    )
+    got = parsers.parse_agy(agy_user(t3_body, step=0), "cid-t3")
+    assert got["role"] == "user"
+    assert got["text"] == "Explain the difference between Codex and Claude"
+    assert "t3_code_instructions" not in got["text"]
+    assert "runtime_info" not in got["text"]
+
+    # Follow-up turn without instructions, only <user_request>
+    got2 = parsers.parse_agy(agy_user("<user_request>\nfollow up\n</user_request>", step=2), "cid-t3")
+    assert got2["text"] == "follow up"
+
+    # Prose mentioning <user_request> in a normal session is preserved untouched
+    prose = "Why did <user_request>foo</user_request> fail in XML?"
+    got3 = parsers.parse_agy(agy_user(prose, step=3), "cid-plain")
+    assert got3["text"] == prose
+
+    # Wrapper-only turn yields empty text instead of leaking <USER_REQUEST>
+    only_boiler = "<t3_code_instructions>rules</t3_code_instructions><runtime_info>info</runtime_info>"
+    got4 = parsers.parse_agy(agy_user(only_boiler, step=4), "cid-t3")
+    assert got4["text"] == ""
+
+
 def test_agy_planner_response_text_thinking_and_tools():
     obj = agy_assistant(
         "final answer",
@@ -226,10 +254,12 @@ def test_agy_summaries_and_history_readers(env):
     dbp = agy_summaries_db(env["agy"], [
         (cid, "my agy task", '["file:///Users/me/my%20repo"]', ""),
         ("sub-1", "", '["file:///Users/me/sub"]', cid),
+        ("t3-1", "Configure T3 Code interaction mode", '["file:///Users/me/leads"]', ""),
     ])
     got = parsers.agy_summaries(dbp)
     assert got[cid] == {"title": "my agy task", "project": "/Users/me/my repo", "parent": None}
     assert got["sub-1"] == {"title": None, "project": "/Users/me/sub", "parent": cid}
+    assert got["t3-1"] == {"title": None, "project": "/Users/me/leads", "parent": None}
 
     hist = env["agy"].parent / "history.jsonl"
     hist.write_text(

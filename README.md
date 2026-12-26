@@ -155,7 +155,7 @@ name into a conversation.
 | `RETRACE_CLAUDE_ROOT` | `~/.claude/projects` | transcript root |
 | `RETRACE_CODEX_ROOT` | `~/.codex/sessions` | transcript root |
 | `RETRACE_CODEX_INDEX` | `~/.codex/session_index.jsonl` | where Codex keeps session names |
-| `RETRACE_AGY_ROOT` | `~/.gemini/antigravity-cli/brain` | Antigravity transcript root |
+| `RETRACE_AGY_ROOT` | `~/.gemini/antigravity-cli/brain` (+ T3 Code ACP brains) | Antigravity transcript root(s), `:`-separated |
 | `RETRACE_AGY_SUMMARIES` | `~/.gemini/antigravity-cli/conversation_summaries.db` | Antigravity titles and workspaces |
 | `RETRACE_AGY_HISTORY` | `~/.gemini/antigravity-cli/history.jsonl` | Antigravity fallback workspace history |
 | `RETRACE_NO_AUTO` | unset | disable the freshness pass before queries |
@@ -236,9 +236,12 @@ different places:
 * **Codex** keeps names in `~/.codex/session_index.jsonl`, beside the sessions
   directory rather than in them, keyed by the same id `codex resume` takes.
 * **Antigravity (`agy`)** keeps session titles and workspace paths in
-  `~/.gemini/antigravity-cli/conversation_summaries.db` (opened read-only, with
-  `history.jsonl` as a workspace fallback), while transcripts live at
-  `brain/<id>/.system_generated/logs/transcript.jsonl`.
+  `conversation_summaries.db` (opened read-only, with `history.jsonl` as a
+  workspace fallback) beside each `brain/` root, while transcripts live at
+  `brain/<id>/.system_generated/logs/transcript.jsonl`. Both the CLI root
+  (`~/.gemini/antigravity-cli/brain`) and T3 Code's isolated ACP roots
+  (`~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain`) are indexed
+  automatically.
 
 `retrace name` is separate: it stores a label in retrace's own database, and a
 label wins over a CLI-set name. Nothing is ever written to a transcript to change

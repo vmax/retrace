@@ -151,17 +151,25 @@ releases. So:
   `<root>/<conversation-id>/.system_generated/logs/transcript.jsonl` beside
   `transcript_full.jsonl`, `chunks/`, and thousands of `.system_generated/steps/`
   files. Glob that exact path — `rglob("*.jsonl")` would index 4 copies of every
-  message and blow the incremental scan budget.
+  message and blow the incremental scan budget. When Antigravity is launched via
+  T3 Code (ACP server), T3 isolates its data under
+  `~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/brain`; default
+  discovery includes both roots (while `RETRACE_AGY_ROOT` replaces discovery and
+  accepts an `os.pathsep`-separated list).
 - Antigravity wraps `USER_INPUT` in `<USER_REQUEST>...</USER_REQUEST>` plus
-  `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>`; unwrap it before indexing
-  or `query.clean_title` rejects every title as markup (`<`). `GENERIC` and
-  `SYSTEM_MESSAGE` steps carry tool/task output and stay excluded unless
-  `include_tools=True`.
+  `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>`, and T3 Code additionally
+  wraps prompts in `<t3_code_instructions>`, `<user_request>`, and
+  `<runtime_info>`; unwrap both before indexing or `query.clean_title` rejects
+  every title as markup (`<`) and ~3.5KB of boilerplate pollutes FTS5.
+  `GENERIC` and `SYSTEM_MESSAGE` steps carry tool/task output and stay excluded
+  unless `include_tools=True`.
 - Antigravity titles and workspace URIs live in a sibling SQLite database
   (`conversation_summaries.db`, opened read-only via `?mode=ro`), with
-  `history.jsonl` as a workspace fallback. Include the `-wal` file in the cache
-  stamp: SQLite WAL updates do not change the main db file's size or mtime until
-  checkpoint.
+  `history.jsonl` as a workspace fallback — one pair per Antigravity root.
+  Include each `-wal` file in the cache stamp: SQLite WAL updates do not change
+  the main db file's size or mtime until checkpoint. Boilerplate T3 Code
+  auto-titles (`Configure T3 Code interaction mode`) are ignored so the real
+  opening user prompt wins.
 
 ## Query semantics worth keeping
 

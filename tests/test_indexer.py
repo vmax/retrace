@@ -336,3 +336,99 @@ def test_agy_tool_output_excluded_by_default_and_included_on_rebuild(db, env):
     allofit = " ".join(t for (t,) in db.execute("SELECT text FROM msgs"))
     assert secret in allofit
     assert storage.fts_integrity_ok(db)
+
+
+def test_agy_multi_root_and_t3_code_auto_discovery(db, env, monkeypatch):
+    """Default discovery picks up both ~/.gemini/antigravity-cli/brain and
+    T3 Code's ~/.t3/userdata/providers/antigravity/<hash>/antigravity-acp/brain,
+    reads each root's own conversation_summaries.db, and strips T3 wrappers."""
+    fake_home = env["tmp"] / "home"
+    cli_brain = fake_home / ".gemini" / "antigravity-cli" / "brain"
+    t3_brain = (
+        fake_home / ".t3" / "userdata" / "providers" / "antigravity"
+        / "deadbeef" / "antigravity-acp" / "brain"
+    )
+    cli_cid = "44444444-aaaa-bbbb-cccc-000000000001"
+    t3_cid = "44444444-aaaa-bbbb-cccc-000000000002"
+
+    jsonl(agy_transcript_path(cli_brain, cli_cid), [
+        agy_user("direct cli session", step=0, ts="2026-06-04T10:00:00Z"),
+        agy_assistant("cli reply", step=1, ts="2026-06-04T10:00:05Z"),
+    ])
+    agy_summaries_db(cli_brain, [
+        (cli_cid, "cli custom title", '["file:///work/cli"]', ""),
+    ])
+
+    t3_prompt = (
+        "<t3_code_instructions>\n## T3 Code interaction mode: Default\n</t3_code_instructions>\n"
+        "<user_request>\nhello from t3 code\n</user_request>"
+        "<runtime_info>running in T3 Code</runtime_info>"
+    )
+    jsonl(agy_transcript_path(t3_brain, t3_cid), [
+        agy_user(t3_prompt, step=0, ts="2026-06-04T11:00:00Z"),
+        agy_assistant("hi from t3 agy", step=1, ts="2026-06-04T11:00:05Z"),
+    ])
+    agy_summaries_db(t3_brain, [
+        (t3_cid, "Configure T3 Code interaction mode", '["file:///work/leads"]', ""),
+    ], wal=True)
+
+    monkeypatch.delenv("RETRACE_AGY_ROOT", raising=False)
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: fake_home))
+
+    rep = indexer.index(db)
+    assert rep.missing_roots == []
+    by_id = {r["session"]: r for r in query.session_rows(db)}
+    assert set(by_id) == {cli_cid, t3_cid}
+    assert by_id[cli_cid]["title"] == "cli custom title"
+    assert by_id[cli_cid]["project"] == "/work/cli"
+    # Boilerplate auto-title dropped -> real unwrapped user message wins
+    assert by_id[t3_cid]["title"] == "hello from t3 code"
+    assert by_id[t3_cid]["project"] == "/work/leads"
+
+    all_text = " ".join(t for (t,) in db.execute("SELECT text FROM msgs WHERE session=?", (t3_cid,)))
+    assert "t3_code_instructions" not in all_text
+    assert "runtime_info" not in all_text
+
+    # WAL update in the T3 Code summaries DB is detected on the next pass
+    import sqlite3
+    con = sqlite3.connect(t3_brain.parent / "conversation_summaries.db")
+    con.execute("PRAGMA wal_autocheckpoint=0")
+    con.execute("UPDATE conversation_summaries SET title='Real T3 Title' WHERE conversation_id=?", (t3_cid,))
+    con.commit()
+    try:
+        rep2 = indexer.index(db)
+        assert rep2.named == 1
+        by_id2 = {r["session"]: r for r in query.session_rows(db)}
+        assert by_id2[t3_cid]["title"] == "Real T3 Title"
+        assert indexer.index(db).named == 0
+    finally:
+        con.close()
+
+
+def test_agy_t3_only_without_cli_dir_does_not_report_missing_root(db, env, monkeypatch):
+    fake_home = env["tmp"] / "home_t3_only"
+    t3_brain = (
+        fake_home / ".t3" / "userdata" / "providers" / "antigravity"
+        / "cafebabe" / "antigravity-acp" / "brain"
+    )
+    cid = "55555555-aaaa-bbbb-cccc-000000000001"
+    jsonl(agy_transcript_path(t3_brain, cid), [agy_user("only t3", step=0)])
+
+    monkeypatch.delenv("RETRACE_AGY_ROOT", raising=False)
+    monkeypatch.setattr(pathlib.Path, "home", classmethod(lambda cls: fake_home))
+
+    rep = indexer.index(db)
+    assert rep.missing_roots == []
+    assert [r["session"] for r in query.session_rows(db)] == [cid]
+
+
+def test_agy_root_env_accepts_pathsep_list(db, env, monkeypatch):
+    r1 = env["tmp"] / "agy1" / "brain"
+    r2 = env["tmp"] / "agy2" / "brain"
+    jsonl(agy_transcript_path(r1, "c1"), [agy_user("from root 1", step=0)])
+    jsonl(agy_transcript_path(r2, "c2"), [agy_user("from root 2", step=0)])
+    monkeypatch.setenv("RETRACE_AGY_ROOT", f"{r1}{os.pathsep}{r2}")
+
+    rep = indexer.index(db)
+    assert rep.scanned == 2
+    assert {r["session"] for r in query.session_rows(db)} == {"c1", "c2"}

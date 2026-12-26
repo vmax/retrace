@@ -53,14 +53,18 @@ WRAPPER_PREFIXES = (
     "<turn_aborted>",
     "<task-notification>",
     "<teammate-message",
+    "<t3_code_instructions>",
+    "<runtime_info>",
     "Caveat:",
     "[tool:",
     "[result]",
 )
 
 _INJECTED_TAG_RE = re.compile(
-    r"<(?:system-reminder|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?"
-    r"(?:</(?:system-reminder|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>|\Z)",
+    r"<(?:system-reminder|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|"
+    r"t3_code_instructions|runtime_info)>.*?"
+    r"(?:</(?:system-reminder|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|"
+    r"t3_code_instructions|runtime_info)>|\Z)",
     re.DOTALL,
 )
 _BLANKS_RE = re.compile(r"\n{3,}")
