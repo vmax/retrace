@@ -307,3 +307,25 @@ def test_named_sessions_are_shown_alongside_text_hits(indexed, capsys):
 def test_search_matching_nothing_at_all_says_so(indexed, capsys):
     cli.main(["s", "zzzznotanywhere"])
     assert "nothing matched" in capsys.readouterr().err
+
+
+def test_cli_agy_source_filter_and_summarize(indexed, env, stubs, capsys):
+    from conftest import agy_assistant, agy_summaries_db, agy_transcript_path, agy_user, jsonl
+
+    cid = "55555555-1111-2222-3333-444444444444"
+    jsonl(agy_transcript_path(env["agy"], cid), [
+        agy_user("antigravity unique needle", step=0),
+        agy_assistant("antigravity reply", step=1),
+    ])
+    agy_summaries_db(env["agy"], [(cid, "agy-session", '["file:///work/agy"]', "")])
+
+    cli.main(["sessions", "--source", "agy"])
+    out = capsys.readouterr().out
+    assert "agy-session" in out and "codex-real-id" not in out
+
+    cli.main(["s", "needle", "--source", "agy"])
+    assert "antigravity unique needle" in capsys.readouterr().out
+
+    stubs.install("agy", "sys.stdout.write('summarised by agy')")
+    cli.main(["sum", cid, "--with", "agy"])
+    assert "summarised by agy" in capsys.readouterr().out

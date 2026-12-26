@@ -26,23 +26,30 @@ DEFAULT_SUMMARY_PROMPT = (
     "Do not offer to help further."
 )
 
+#: supported CLI sources, in display order
+SOURCES = ("claude", "codex", "agy")
+
 DEFAULT_RESUME = {
     "claude": "claude --resume {id}",
     "codex": "codex resume {id}",
+    "agy": "agy --resume {id}",
 }
 
-# Both use documented non-interactive modes and read the transcript on stdin, so
-# nothing depends on the directory the session was started in - unlike --resume,
-# whose session lookup is scoped to the original project directory.
+# All three use documented non-interactive modes and read the transcript on
+# stdin, so nothing depends on the directory the session was started in - unlike
+# --resume, whose session lookup is scoped to the original project directory.
 #
 #   --no-session-persistence / --ephemeral : summarising must not create new
 #       sessions, or retrace would index its own summaries on the next pass.
+#       (Antigravity's `agy -p` has no ephemeral flag yet; --mode plan keeps it
+#       read-only and --disable-slash-commands keeps transcript lines literal.)
 #   --skip-git-repo-check : without it `codex exec` refuses to run outside a
 #       trusted directory.
 #   -s read-only : summarising must never touch the filesystem.
 DEFAULT_SUMMARIZE = {
     "claude": "claude -p --no-session-persistence {prompt}",
     "codex": "codex exec --ephemeral --skip-git-repo-check -s read-only {prompt}",
+    "agy": "agy -p --mode plan --disable-slash-commands {prompt}",
 }
 
 
@@ -79,6 +86,7 @@ def roots() -> list[tuple[str, Path]]:
     return [
         ("claude", Path(env("CLAUDE_ROOT") or Path.home() / ".claude" / "projects")),
         ("codex", Path(env("CODEX_ROOT") or Path.home() / ".codex" / "sessions")),
+        ("agy", Path(env("AGY_ROOT") or Path.home() / ".gemini" / "antigravity-cli" / "brain")),
     ]
 
 
@@ -92,6 +100,26 @@ def codex_index_path() -> Path:
     if override:
         return Path(override)
     return dict(roots())["codex"].parent / "session_index.jsonl"
+
+
+def agy_summaries_path() -> Path:
+    """Antigravity's summary database: titles, workspace URIs, parent ids.
+
+    Sits beside the ``brain`` directory rather than inside it, like Codex's
+    ``session_index.jsonl``.
+    """
+    override = env("AGY_SUMMARIES")
+    if override:
+        return Path(override)
+    return dict(roots())["agy"].parent / "conversation_summaries.db"
+
+
+def agy_history_path() -> Path:
+    """Antigravity's prompt history: fallback source of conversation workspaces."""
+    override = env("AGY_HISTORY")
+    if override:
+        return Path(override)
+    return dict(roots())["agy"].parent / "history.jsonl"
 
 
 def no_auto_index() -> bool:

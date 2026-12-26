@@ -1,6 +1,6 @@
 # retrace
 
-Search, browse and manage your local Claude Code and Codex CLI sessions.
+Search, browse and manage your local Claude Code, Codex and Antigravity CLI sessions.
 
 ```sh
 uv tool install git+https://github.com/vmax/retrace
@@ -22,9 +22,9 @@ retrace s conntrack --sessions --since 2026-06-01
 retrace sessions              # titled session list, newest first
 retrace projects              # project folders with session/message counts
 retrace show 2                # read the 2nd most recent session in $PAGER
-retrace resume 2              # hand it back to claude/codex
+retrace resume 2              # hand it back to claude/codex/agy
 retrace name 2 "mikrotik ipsec debugging"   # quote the label; flags go last
-retrace sum 2 --label         # summarise via claude/codex, store as the label
+retrace sum 2 --label         # summarise via claude/codex/agy, store as the label
 retrace rm 2                  # delete the transcript (confirms first)
 retrace index --full          # rebuild the index
 retrace stats
@@ -37,8 +37,8 @@ telemetry. Every invocation is short-lived and reads local files. The index is a
 SQLite database at `~/.cache/retrace/index.db`.
 
 The one exception is explicit and on demand: `retrace sum` pipes a transcript to
-your **local** `claude` or `codex` binary, which then talks to whichever API you
-have configured. Nothing else ever sends your transcripts anywhere.
+your **local** `claude`, `codex` or `agy` binary, which then talks to whichever
+API you have configured. Nothing else ever sends your transcripts anywhere.
 
 retrace also **never writes to a transcript file**. It reads them, and it deletes
 them when you ask it to. That is the whole set of operations.
@@ -81,12 +81,12 @@ treated as a prefix, so results appear while you type.
 | <kbd>Enter</kbd> | resume the session (on a folder row: descend into it) |
 | <kbd>Ctrl</kbd>+<kbd>P</kbd> | action menu: <kbd>R</kbd> read, <kbd>S</kbd> summarise, <kbd>L</kbd> label, <kbd>P</kbd> print, <kbd>D</kbd> delete |
 | <kbd>Ctrl</kbd>+<kbd>S</kbd> | read the whole session in `$PAGER`, positioned on the hit |
-| <kbd>Alt</kbd>+<kbd>S</kbd> | summarise it with claude/codex |
+| <kbd>Alt</kbd>+<kbd>S</kbd> | summarise it with claude/codex/agy |
 | <kbd>Ctrl</kbd>+<kbd>R</kbd> | rename (label) the session |
 | <kbd>Ctrl</kbd>+<kbd>P</kbd> <kbd>D</kbd> or <kbd>F8</kbd> | delete the session (confirmation dialog) |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | print the selected message and exit |
 | <kbd>Alt</kbd>+<kbd>P</kbd> | switch between folder and session level |
-| <kbd>Alt</kbd>+<kbd>A</kbd> / <kbd>Alt</kbd>+<kbd>C</kbd> / <kbd>Alt</kbd>+<kbd>X</kbd> | source: all / claude / codex |
+| <kbd>Alt</kbd>+<kbd>A</kbd> / <kbd>Alt</kbd>+<kbd>C</kbd> / <kbd>Alt</kbd>+<kbd>X</kbd> / <kbd>Alt</kbd>+<kbd>G</kbd> | source: all / claude / codex / agy |
 | <kbd>Alt</kbd>+<kbd>U</kbd> | cycle role filter: any → user → assistant |
 | <kbd>Alt</kbd>+<kbd>D</kbd> | flip newest ⇄ oldest |
 | <kbd>Escape</kbd> | clear the query, then the filters — never exits |
@@ -151,13 +151,18 @@ name into a conversation.
 | `RETRACE_CLAUDE_ROOT` | `~/.claude/projects` | transcript root |
 | `RETRACE_CODEX_ROOT` | `~/.codex/sessions` | transcript root |
 | `RETRACE_CODEX_INDEX` | `~/.codex/session_index.jsonl` | where Codex keeps session names |
+| `RETRACE_AGY_ROOT` | `~/.gemini/antigravity-cli/brain` | Antigravity transcript root |
+| `RETRACE_AGY_SUMMARIES` | `~/.gemini/antigravity-cli/conversation_summaries.db` | Antigravity titles and workspaces |
+| `RETRACE_AGY_HISTORY` | `~/.gemini/antigravity-cli/history.jsonl` | Antigravity fallback workspace history |
 | `RETRACE_NO_AUTO` | unset | disable the freshness pass before queries |
 | `RETRACE_VERBOSE` | unset | list unparseable entries after indexing |
 | `RETRACE_PAGER` / `PAGER` | `less` | pager (`-R +N` added only for `less`) |
 | `RETRACE_CLAUDE_RESUME` | `claude --resume {id}` | resume template |
 | `RETRACE_CODEX_RESUME` | `codex resume {id}` | resume template |
+| `RETRACE_AGY_RESUME` | `agy --resume {id}` | resume template |
 | `RETRACE_CLAUDE_SUMMARIZE` | `claude -p --no-session-persistence {prompt}` | summarise template |
 | `RETRACE_CODEX_SUMMARIZE` | `codex exec --ephemeral --skip-git-repo-check -s read-only {prompt}` | summarise template |
+| `RETRACE_AGY_SUMMARIZE` | `agy -p --mode plan --disable-slash-commands {prompt}` | summarise template |
 | `RETRACE_SUMMARY_PROMPT` | built-in | summarisation instruction |
 | `RETRACE_SUMMARY_MAX` | `400000` | chars sent; head+tail clamp above this |
 | `RETRACE_SUMMARY_TIMEOUT` | `600` | seconds |
@@ -226,6 +231,10 @@ different places:
   start of the file. Last rename wins.
 * **Codex** keeps names in `~/.codex/session_index.jsonl`, beside the sessions
   directory rather than in them, keyed by the same id `codex resume` takes.
+* **Antigravity (`agy`)** keeps session titles and workspace paths in
+  `~/.gemini/antigravity-cli/conversation_summaries.db` (opened read-only, with
+  `history.jsonl` as a workspace fallback), while transcripts live at
+  `brain/<id>/.system_generated/logs/transcript.jsonl`.
 
 `retrace name` is separate: it stores a label in retrace's own database, and a
 label wins over a CLI-set name. Nothing is ever written to a transcript to change

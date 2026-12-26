@@ -7,15 +7,15 @@ for users; this is the stuff you need before you touch the code.
 
 ## What this is
 
-`retrace` indexes local Claude Code and Codex CLI session transcripts into SQLite
-FTS5 and gives you a CLI plus a Textual browser over them. Single user, local
-only, no daemon, no network of its own.
+`retrace` indexes local Claude Code, Codex CLI and Antigravity CLI (`agy`)
+session transcripts into SQLite FTS5 and gives you a CLI plus a Textual browser
+over them. Single user, local only, no daemon, no network of its own.
 
 ```
 src/retrace/
   config.py    env lookups (RETRACE_*), roots, command templates
   storage.py   schema, connect(), meta k/v, the FTS5 delete protocol
-  parsers.py   as_text, harvest, parse_claude, parse_codex, prescan
+  parsers.py   as_text, harvest, parse_claude, parse_codex, parse_agy, prescan
   indexer.py   incremental walk, offsets, exclusions, full rebuild
   query.py     prep_query, search, session_rows, project_rows, message_feed
   sessions.py  resolve_session, labels, delete_session, render_session
@@ -147,6 +147,21 @@ releases. So:
 - Project labels prefer a literal `cwd` from inside the transcript. Un-slugging a
   directory name is lossy: `-home-max-fingular-infra` reverses to
   `/home/max/fingular/infra`, which is wrong.
+- Antigravity transcripts live at
+  `<root>/<conversation-id>/.system_generated/logs/transcript.jsonl` beside
+  `transcript_full.jsonl`, `chunks/`, and thousands of `.system_generated/steps/`
+  files. Glob that exact path — `rglob("*.jsonl")` would index 4 copies of every
+  message and blow the incremental scan budget.
+- Antigravity wraps `USER_INPUT` in `<USER_REQUEST>...</USER_REQUEST>` plus
+  `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>`; unwrap it before indexing
+  or `query.clean_title` rejects every title as markup (`<`). `GENERIC` and
+  `SYSTEM_MESSAGE` steps carry tool/task output and stay excluded unless
+  `include_tools=True`.
+- Antigravity titles and workspace URIs live in a sibling SQLite database
+  (`conversation_summaries.db`, opened read-only via `?mode=ro`), with
+  `history.jsonl` as a workspace fallback. Include the `-wal` file in the cache
+  stamp: SQLite WAL updates do not change the main db file's size or mtime until
+  checkpoint.
 
 ## Query semantics worth keeping
 

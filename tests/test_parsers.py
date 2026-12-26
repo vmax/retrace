@@ -5,7 +5,17 @@ import json
 import pytest
 
 from retrace import parsers
-from conftest import claude_msg, codex_meta, codex_msg, jsonl
+from conftest import (
+    agy_assistant,
+    agy_summaries_db,
+    agy_tool_result,
+    agy_transcript_path,
+    agy_user,
+    claude_msg,
+    codex_meta,
+    codex_msg,
+    jsonl,
+)
 
 
 def test_claude_string_content():
@@ -141,3 +151,90 @@ def test_as_text_on_unserialisable_objects():
             return "<weird>"
 
     assert isinstance(parsers.as_text({"k": Weird()}), str)
+
+
+# ------------------------------------------------------------------ antigravity
+
+def test_agy_user_unwraps_tags():
+    got = parsers.parse_agy(agy_user("fix the wal stamp", step=0), "cid-1")
+    assert got["role"] == "user"
+    assert got["text"] == "fix the wal stamp"
+    assert got["key"] == "step:0"
+    assert got["session"] == "cid-1"
+
+
+def test_agy_user_plain_content_and_metadata_strip():
+    got = parsers.parse_agy(
+        agy_user("plain message\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>",
+                 step=2, wrapped=False),
+        "cid-1",
+    )
+    assert got["role"] == "user" and got["text"] == "plain message"
+
+
+def test_agy_planner_response_text_thinking_and_tools():
+    obj = agy_assistant(
+        "final answer",
+        step=1,
+        thinking="step by step",
+        tool_calls=[{"name": "run_command", "args": {"CommandLine": "echo SECRET"}}],
+    )
+    default = parsers.parse_agy(obj, "cid-1", include_tools=False)
+    assert default["role"] == "assistant"
+    assert default["text"] == "step by step\nfinal answer"
+    assert "SECRET" not in default["text"]
+
+    with_tools = parsers.parse_agy(obj, "cid-1", include_tools=True)
+    assert "[tool:run_command]" in with_tools["text"]
+    assert "SECRET" in with_tools["text"]
+
+
+def test_agy_generic_and_system_require_include_tools():
+    res = agy_tool_result("Command output: AKIASECRET", step=2)
+    sys_msg = agy_tool_result("Task output: AKIASECRET", step=3,
+                              kind="SYSTEM_MESSAGE", source="SYSTEM")
+    assert parsers.parse_agy(res, "cid-1", include_tools=False) is None
+    assert parsers.parse_agy(sys_msg, "cid-1", include_tools=False) is None
+
+    got_res = parsers.parse_agy(res, "cid-1", include_tools=True)
+    assert got_res["role"] == "tool" and got_res["text"].startswith("[result] ")
+    assert "AKIASECRET" in got_res["text"]
+
+    got_sys = parsers.parse_agy(sys_msg, "cid-1", include_tools=True)
+    assert got_sys["role"] == "system" and "AKIASECRET" in got_sys["text"]
+
+
+def test_agy_survives_hostile_shapes():
+    for hostile in (
+        {"type": {"nested": "dict"}, "source": ["list"], "step_index": True},
+        {"type": "PLANNER_RESPONSE", "tool_calls": "not-a-list", "content": {"text": "ok"}},
+        {"type": "USER_INPUT", "content": None, "created_at": {"ts": 1}},
+    ):
+        got = parsers.parse_agy(hostile, "cid-1", include_tools=True)
+        assert got is None or isinstance(got["role"], str)
+
+
+def test_agy_sid_from_transcript_path(env):
+    cid = "baa9e59d-de1b-4158-94b0-b5da756e7608"
+    p = agy_transcript_path(env["agy"], cid)
+    assert parsers.agy_sid(p) == cid
+    assert parsers.prescan("agy", p)["sid"] == cid
+
+
+def test_agy_summaries_and_history_readers(env):
+    cid = "11111111-2222-3333-4444-555555555555"
+    dbp = agy_summaries_db(env["agy"], [
+        (cid, "my agy task", '["file:///Users/me/my%20repo"]', ""),
+        ("sub-1", "", '["file:///Users/me/sub"]', cid),
+    ])
+    got = parsers.agy_summaries(dbp)
+    assert got[cid] == {"title": "my agy task", "project": "/Users/me/my repo", "parent": None}
+    assert got["sub-1"] == {"title": None, "project": "/Users/me/sub", "parent": cid}
+
+    hist = env["agy"].parent / "history.jsonl"
+    hist.write_text(
+        "not json\n"
+        + json.dumps({"conversationId": "h-1", "workspace": "/work/from-history"}) + "\n"
+    )
+    assert parsers.agy_history_workspaces(hist) == {"h-1": "/work/from-history"}
+    assert parsers.agy_summaries(env["tmp"] / "missing.db") == {}

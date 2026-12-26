@@ -32,13 +32,16 @@ def env(tmp_path, monkeypatch):
             monkeypatch.delenv(k, raising=False)
     claude = tmp_path / "claude" / "projects"
     codex = tmp_path / "codex" / "sessions"
+    agy = tmp_path / "agy" / "brain"
     claude.mkdir(parents=True)
     codex.mkdir(parents=True)
+    agy.mkdir(parents=True)
     monkeypatch.setenv("RETRACE_DB", str(tmp_path / "index.db"))
     monkeypatch.setenv("RETRACE_CLAUDE_ROOT", str(claude))
     monkeypatch.setenv("RETRACE_CODEX_ROOT", str(codex))
+    monkeypatch.setenv("RETRACE_AGY_ROOT", str(agy))
     monkeypatch.setenv("NO_COLOR", "1")
-    return {"tmp": tmp_path, "claude": claude, "codex": codex,
+    return {"tmp": tmp_path, "claude": claude, "codex": codex, "agy": agy,
             "db": tmp_path / "index.db"}
 
 
@@ -119,6 +122,69 @@ def codex_msg(role: str, text, ts="2026-06-02T09:01:00Z"):
         "payload": {"type": "message", "role": role,
                     "content": [{"type": key, "text": text}]},
     }
+
+
+def agy_transcript_path(root: Path, cid: str) -> Path:
+    return root / cid / ".system_generated" / "logs" / "transcript.jsonl"
+
+
+def agy_user(text: str, step: int = 0, ts="2026-06-03T10:00:00Z", wrapped=True):
+    body = (
+        f"<USER_REQUEST>\n{text}\n</USER_REQUEST>\n"
+        "<ADDITIONAL_METADATA>\nThe current local time is: 2026-06-03T13:00:00+03:00.\n"
+        "</ADDITIONAL_METADATA>"
+    ) if wrapped else text
+    return {
+        "step_index": step, "source": "USER_EXPLICIT", "type": "USER_INPUT",
+        "status": "DONE", "created_at": ts, "content": body,
+    }
+
+
+def agy_assistant(text: str | None = None, step: int = 1, ts="2026-06-03T10:00:05Z",
+                  thinking: str | None = None, tool_calls: list | None = None):
+    o = {
+        "step_index": step, "source": "MODEL", "type": "PLANNER_RESPONSE",
+        "status": "DONE", "created_at": ts, "model": "gemini-4-neon-high",
+    }
+    if text is not None:
+        o["content"] = text
+    if thinking is not None:
+        o["thinking"] = thinking
+    if tool_calls is not None:
+        o["tool_calls"] = tool_calls
+    return o
+
+
+def agy_tool_result(text: str, step: int = 2, ts="2026-06-03T10:00:06Z",
+                    kind: str = "GENERIC", source: str = "MODEL"):
+    return {
+        "step_index": step, "source": source, "type": kind,
+        "status": "DONE", "created_at": ts, "content": text,
+    }
+
+
+def agy_summaries_db(agy_brain_root: Path, rows: list[tuple], wal: bool = False) -> Path:
+    """Create a synthetic Antigravity ``conversation_summaries.db``."""
+    db_path = agy_brain_root.parent / "conversation_summaries.db"
+    con = sqlite3.connect(db_path)
+    if wal:
+        con.execute("PRAGMA journal_mode=WAL")
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries ("
+        "conversation_id TEXT PRIMARY KEY, "
+        "title TEXT NOT NULL DEFAULT '', "
+        "workspace_uris TEXT NOT NULL DEFAULT '[]', "
+        "parent_conversation_id TEXT NOT NULL DEFAULT '')"
+    )
+    con.executemany(
+        "INSERT OR REPLACE INTO conversation_summaries "
+        "(conversation_id, title, workspace_uris, parent_conversation_id) "
+        "VALUES (?, ?, ?, ?)",
+        rows,
+    )
+    con.commit()
+    con.close()
+    return db_path
 
 
 @pytest.fixture

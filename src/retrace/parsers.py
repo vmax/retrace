@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 from .config import PRESCAN_BYTES
 
@@ -199,7 +201,113 @@ def parse_codex(obj: dict, fallback_session: str, include_tools: bool = False):
     return _entry(role, ts, "\n".join(parts), fallback_session, cwd, uid)
 
 
-PARSERS = {"claude": parse_claude, "codex": parse_codex}
+_AGY_USER_REQ_RE = re.compile(
+    r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL
+)
+_AGY_META_TAG_RE = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?"
+    r"</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>",
+    re.DOTALL,
+)
+
+
+def _unwrap_agy_user(text: str) -> str:
+    """Extract the user's message from Antigravity's tagged prompt wrapper.
+
+    Antigravity wraps user turns in ``<USER_REQUEST>...</USER_REQUEST>``
+    followed by ``<ADDITIONAL_METADATA>`` (local time) and
+    ``<USER_SETTINGS_CHANGE>``. Leaving the wrapper on both pollutes FTS5 with
+    repeated boilerplate and makes ``query.clean_title`` reject every title as
+    markup (it starts with ``<``).
+    """
+    if "<USER_REQUEST>" in text:
+        reqs = [m.strip() for m in _AGY_USER_REQ_RE.findall(text) if m.strip()]
+        if reqs:
+            return "\n\n".join(reqs)
+    return _AGY_META_TAG_RE.sub("", text).strip()
+
+
+def parse_agy(obj: dict, fallback_session: str, include_tools: bool = False):
+    kind = as_text(obj.get("type"), 60)
+    src = as_text(obj.get("source"), 60)
+    ts = as_text(obj.get("created_at") or obj.get("timestamp"), 40)
+    cwd = as_text(obj.get("cwd") or obj.get("workspace"), 400)
+    sess = (
+        as_text(
+            obj.get("conversation_id")
+            or obj.get("conversationId")
+            or obj.get("sessionId"),
+            80,
+        )
+        or fallback_session
+    )
+    step = obj.get("step_index")
+    if isinstance(step, (int, str)) and not isinstance(step, bool) and str(step) != "":
+        key = f"step:{step}"
+    else:
+        key = as_text(obj.get("response_id") or obj.get("id") or obj.get("uuid"), 80)
+
+    if (
+        kind == "USER_INPUT"
+        or (kind is None and src and src.startswith("USER"))
+        or (src == "USER_EXPLICIT" and kind != "SYSTEM_MESSAGE")
+    ):
+        parts: list[str] = []
+        content = obj.get("content")
+        if isinstance(content, str):
+            unwrapped = _unwrap_agy_user(content)
+            if unwrapped:
+                parts.append(unwrapped)
+        elif content is not None:
+            harvest(content, parts, include_tools)
+        return _entry("user", ts, "\n".join(parts), sess, cwd, key)
+
+    if kind == "PLANNER_RESPONSE":
+        parts = []
+        thinking = obj.get("thinking")
+        if isinstance(thinking, str) and thinking.strip():
+            parts.append(thinking)
+        content = obj.get("content")
+        if isinstance(content, str):
+            if content.strip():
+                parts.append(content)
+        elif content is not None:
+            harvest(content, parts, include_tools)
+        if include_tools:
+            tool_calls = obj.get("tool_calls")
+            if isinstance(tool_calls, list):
+                for tc in tool_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    name = as_text(tc.get("name") or tc.get("tool_name") or "?")
+                    args = tc.get("args", tc.get("arguments", tc.get("input", "")))
+                    if not isinstance(args, str):
+                        args = as_text(args, 4000) or ""
+                    parts.append(f"[tool:{name}] {args[:4000]}")
+        return _entry("assistant", ts, "\n".join(parts), sess, cwd, key)
+
+    # Tool outputs (GENERIC, etc.) and SYSTEM_MESSAGE carry command output and
+    # file reads: excluded by default (AGENTS.md rule 10).
+    if not include_tools:
+        return None
+
+    role = "system" if (kind == "SYSTEM_MESSAGE" or src == "SYSTEM") else "tool"
+    content = obj.get("content")
+    if isinstance(content, str):
+        body = content
+    elif content is not None:
+        parts = []
+        harvest(content, parts, include_tools)
+        body = "\n".join(parts) if parts else (as_text(content, 4000) or "")
+    else:
+        body = ""
+    if not body.strip():
+        return None
+    text = body[:4000] if role == "system" else f"[result] {body[:4000]}"
+    return _entry(role, ts, text, sess, cwd, key)
+
+
+PARSERS = {"claude": parse_claude, "codex": parse_codex, "agy": parse_agy}
 
 
 # ------------------------------------------------------------------- prescans
@@ -361,6 +469,125 @@ def unslug(source: str, path: Path) -> str:
     return "/" + d.lstrip("-").replace("-", "/") if d.startswith("-") else d
 
 
+def agy_sid(path: Path) -> str | None:
+    """Conversation id from Antigravity's transcript path.
+
+    Transcripts live at ``<root>/<id>/.system_generated/logs/transcript.jsonl``,
+    so the filename stem is always ``transcript``, not the session id.
+    """
+    parts = path.parts
+    if len(parts) >= 4 and parts[-2] == "logs" and parts[-3] == ".system_generated":
+        return parts[-4]
+    for part in reversed(parts[:-1]):
+        m = UUID_RE.search(part)
+        if m:
+            return m.group(1)
+    parent = path.parent.name
+    return parent if parent and parent != "logs" else None
+
+
+def _uri_to_path(uri) -> str | None:
+    if not isinstance(uri, str) or not uri:
+        return None
+    if uri.startswith("file://"):
+        parsed = urlparse(uri)
+        return unquote(parsed.path) or None
+    return uri
+
+
+def _first_workspace(raw) -> str | None:
+    if not raw:
+        return None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        try:
+            raw = json.loads(s)
+        except ValueError:
+            return _uri_to_path(s)
+    if isinstance(raw, list):
+        for item in raw:
+            p = _uri_to_path(item)
+            if p:
+                return p
+    elif isinstance(raw, str):
+        return _uri_to_path(raw)
+    return None
+
+
+def agy_summaries(path: Path) -> dict[str, dict]:
+    """Read Antigravity's ``conversation_summaries.db`` read-only.
+
+    Returns ``{conversation_id: {"title": ..., "project": ..., "parent": ...}}``.
+    Absent, unreadable, or reshaped databases return whatever could be read,
+    never an exception.
+    """
+    out: dict[str, dict] = {}
+    if not path.is_file():
+        return out
+    con = None
+    try:
+        con = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        cols = {
+            r[1] for r in con.execute("PRAGMA table_info(conversation_summaries)")
+        }
+        if "conversation_id" not in cols:
+            return out
+        want = ["conversation_id"] + [
+            c
+            for c in ("title", "workspace_uris", "parent_conversation_id")
+            if c in cols
+        ]
+        for row in con.execute(
+            f"SELECT {', '.join(want)} FROM conversation_summaries"
+        ):
+            rec = dict(zip(want, row))
+            cid = as_text(rec.get("conversation_id"), 80)
+            if not cid:
+                continue
+            title = as_text(rec.get("title"), 200)
+            title = title.strip() or None if title else None
+            project = _first_workspace(rec.get("workspace_uris"))
+            parent = as_text(rec.get("parent_conversation_id"), 80)
+            parent = parent.strip() or None if parent else None
+            out[cid] = {"title": title, "project": project, "parent": parent}
+    except (sqlite3.Error, OSError):
+        return out
+    finally:
+        if con is not None:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+    return out
+
+
+def agy_history_workspaces(path: Path) -> dict[str, str]:
+    """Fallback workspace map from Antigravity's ``history.jsonl``."""
+    out: dict[str, str] = {}
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if not line.strip():
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                cid = as_text(
+                    obj.get("conversationId") or obj.get("conversation_id"), 80
+                )
+                ws = as_text(obj.get("workspace"), 400)
+                if cid and ws:
+                    out[cid] = ws
+    except OSError:
+        return out
+    return out
+
+
 def prescan(source: str, path: Path, nbytes: int = PRESCAN_BYTES) -> dict:
     """One read-only pass over the head of a transcript for its metadata.
 
@@ -376,7 +603,12 @@ def prescan(source: str, path: Path, nbytes: int = PRESCAN_BYTES) -> dict:
     m = CWD_RE.search(blob)
     project = (_unjson(m.group(1)) if m else None) or unslug(source, path)
 
-    sid = codex_sid(blob, path.stem) if source == "codex" else None
+    if source == "codex":
+        sid = codex_sid(blob, path.stem)
+    elif source == "agy":
+        sid = agy_sid(path)
+    else:
+        sid = None
 
     name = None
     for m in NAME_RE.finditer(blob):   # last match wins: renames append

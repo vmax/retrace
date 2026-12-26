@@ -118,8 +118,16 @@ async def test_bad_query_does_not_crash(indexed):
 
 # ---------------------------------------------------------------------- filters
 
-async def test_source_filter_keys(indexed):
-    app = app_for(indexed)
+async def test_source_filter_keys(db, env):
+    from retrace import indexer
+    from conftest import agy_transcript_path, agy_user, claude_msg, codex_meta, codex_msg, jsonl
+
+    jsonl(env["claude"] / "-a" / "a.jsonl", [claude_msg("user", "hi claude", session="c1")])
+    jsonl(env["codex"] / "x.jsonl", [codex_meta(sid="x1"), codex_msg("user", "hi codex")])
+    jsonl(agy_transcript_path(env["agy"], "g1"), [agy_user("hi agy", step=0)])
+    indexer.index(db)
+
+    app = app_for(db)
     async with app.run_test() as pilot:
         await settle(pilot)
         await pilot.press("alt+c")
@@ -128,9 +136,12 @@ async def test_source_filter_keys(indexed):
         await pilot.press("alt+x")
         await settle(pilot)
         assert {r["source"] for r in app.rows.values()} == {"codex"}
+        await pilot.press("alt+g")
+        await settle(pilot)
+        assert {r["source"] for r in app.rows.values()} == {"agy"}
         await pilot.press("alt+a")
         await settle(pilot)
-        assert {r["source"] for r in app.rows.values()} == {"claude", "codex"}
+        assert {r["source"] for r in app.rows.values()} == {"claude", "codex", "agy"}
 
 
 async def test_role_cycle_key(indexed):
@@ -818,8 +829,8 @@ async def test_the_status_legend_names_where_a_key_takes_you(indexed):
         status = text_of(app.query_one("#status"))
         # sorted newest first, so the sort key offers "oldest"
         assert "alt+d oldest" in status
-        assert "alt+c claude" in status and "alt+x codex" in status
-        assert "alt+a both" not in status        # already showing both
+        assert "alt+c claude" in status and "alt+x codex" in status and "alt+g agy" in status
+        assert "alt+a all" not in status        # already showing all
 
         await pilot.press("alt+d")
         await settle(pilot)
@@ -828,7 +839,7 @@ async def test_the_status_legend_names_where_a_key_takes_you(indexed):
         await pilot.press("alt+c")
         await settle(pilot)
         status = text_of(app.query_one("#status"))
-        assert "alt+a both" in status and "alt+c claude" not in status
+        assert "alt+a all" in status and "alt+c claude" not in status
 
 
 async def test_the_role_legend_cycles(indexed):

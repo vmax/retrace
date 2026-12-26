@@ -177,6 +177,34 @@ def test_no_template_for_unknown_source(indexed):
         actions.resume_argv({"source": "gemini", "session": "x"})
 
 
+def test_agy_resume_and_summarize_templates(db, env, stubs, monkeypatch):
+    from retrace import indexer
+    from conftest import agy_assistant, agy_summaries_db, agy_transcript_path, agy_user, jsonl
+
+    cid = "44444444-1111-2222-3333-444444444444"
+    proj = env["tmp"] / "agyproj"
+    proj.mkdir()
+    jsonl(agy_transcript_path(env["agy"], cid), [
+        agy_user("wire up agy tracking", step=0),
+        agy_assistant("done", step=1),
+    ])
+    agy_summaries_db(env["agy"], [(cid, "", f'["{proj.as_uri()}"]', "")])
+    indexer.index(db)
+
+    r = sessions.session_by_id(db, cid)
+    assert actions.resume_argv(r) == ["agy", "--resume", cid]
+    assert actions.resume_cwd(r) == str(proj)
+
+    monkeypatch.setenv("RETRACE_AGY_RESUME", "agy --conversation {id}")
+    assert actions.resume_argv(r) == ["agy", "--conversation", cid]
+
+    stubs.install("agy", "sys.stdout.write('agy summary')")
+    assert actions.summarize_session(db, r) == "agy summary"
+    call = stubs.calls("agy")[0]
+    assert call["argv"][1:-1] == ["-p", "--mode", "plan", "--disable-slash-commands"]
+    assert "wire up agy tracking" in call["stdin"]
+
+
 # ------------------------------------------------------------------------ pager
 
 def test_pager_receives_a_file_and_the_text(stubs, monkeypatch, tmp_path):

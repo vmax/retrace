@@ -13,7 +13,14 @@ import sqlite3
 from pathlib import Path
 
 from . import config, storage
-from .parsers import PARSERS, codex_names, prescan, rename_from_text
+from .parsers import (
+    PARSERS,
+    agy_history_workspaces,
+    agy_summaries,
+    codex_names,
+    prescan,
+    rename_from_text,
+)
 
 
 #: How many unparseable lines are kept as examples. The *count* is not capped -
@@ -48,6 +55,44 @@ def excluded_paths(db: sqlite3.Connection) -> set[str]:
     return {p for (p,) in db.execute("SELECT path FROM excluded")}
 
 
+def _iter_transcripts(source: str, root: Path) -> list[Path]:
+    if source == "agy":
+        # Antigravity writes transcript.jsonl, transcript_full.jsonl and chunks/
+        # under `<id>/.system_generated/logs/` beside thousands of step output
+        # directories. Targeting the exact path avoids both 4x duplicates and a
+        # full tree walk over `.system_generated/steps/`.
+        return sorted(root.glob("*/.system_generated/logs/transcript.jsonl"))
+    return sorted(root.rglob("*.jsonl"))
+
+
+def _file_stamp(path: Path) -> str:
+    try:
+        st = path.stat()
+        return f"{st.st_size}:{st.st_mtime}"
+    except OSError:
+        return "-"
+
+
+def _agy_meta_stamp() -> str:
+    # Include the WAL file: SQLite in WAL mode updates `-wal` without touching
+    # the main db file's size or mtime until a checkpoint runs.
+    sdb = config.agy_summaries_path()
+    wal = sdb.with_name(sdb.name + "-wal")
+    hist = config.agy_history_path()
+    return f"{_file_stamp(sdb)}|{_file_stamp(wal)}|{_file_stamp(hist)}"
+
+
+def _load_agy_meta() -> dict[str, dict]:
+    out = agy_summaries(config.agy_summaries_path())
+    for cid, ws in agy_history_workspaces(config.agy_history_path()).items():
+        rec = out.get(cid)
+        if rec is None:
+            out[cid] = {"title": None, "project": ws, "parent": None}
+        elif not rec.get("project"):
+            rec["project"] = ws
+    return out
+
+
 def index(db: sqlite3.Connection, include_tools: bool = False, roots=None) -> Report:
     """One incremental pass. Honours the exclusion list (AGENTS.md rule 5).
 
@@ -63,11 +108,20 @@ def index(db: sqlite3.Connection, include_tools: bool = False, roots=None) -> Re
         rep.rebuilt = True
     skip = excluded_paths(db)
 
+    agy_meta: dict[str, dict] | None = None
+    agy_named = 0
+
+    def get_agy_meta() -> dict[str, dict]:
+        nonlocal agy_meta
+        if agy_meta is None:
+            agy_meta = _load_agy_meta()
+        return agy_meta
+
     for source, root in roots if roots is not None else config.roots():
         if not root.is_dir():
             rep.missing_roots.append((source, root))
             continue
-        for path in sorted(root.rglob("*.jsonl")):
+        for path in _iter_transcripts(source, root):
             if str(path) in skip:
                 continue
             rep.scanned += 1
@@ -84,6 +138,7 @@ def index(db: sqlite3.Connection, include_tools: bool = False, roots=None) -> Re
 
             off = 0
             meta = None
+            prev_name = row[5] if row else None
             if row:
                 if row[0] == size and row[2] == mtime:
                     continue                     # untouched since the last run
@@ -103,6 +158,17 @@ def index(db: sqlite3.Connection, include_tools: bool = False, roots=None) -> Re
                 if meta is not None:
                     scanned["cli_name"] = meta.get("cli_name") or scanned["cli_name"]
                 meta = scanned
+            if source == "agy":
+                info = get_agy_meta().get(meta.get("sid") or "")
+                if info:
+                    if not meta.get("project") and info.get("project"):
+                        meta["project"] = info["project"]
+                    if info.get("title"):
+                        if info["title"] != prev_name:
+                            agy_named += 1
+                        meta["cli_name"] = info["title"]
+                    if info.get("parent"):
+                        meta["sidechain"] = True
 
             try:
                 rep.added += ingest(
@@ -117,10 +183,51 @@ def index(db: sqlite3.Connection, include_tools: bool = False, roots=None) -> Re
                 storage.delete_messages(db, "path=?", (str(path),))
         db.commit()
 
-    rep.named = sync_codex_names(db)
+    rep.named = sync_codex_names(db) + agy_named + sync_agy_meta(db, agy_meta)
     storage.meta_set(db, "include_tools", "1" if include_tools else "0")
     db.commit()
     return rep
+
+
+def sync_agy_meta(
+    db: sqlite3.Connection, preloaded: dict[str, dict] | None = None
+) -> int:
+    """Sync Antigravity titles and workspaces from ``conversation_summaries.db``.
+
+    Like Codex's ``session_index.jsonl``, Antigravity stores session titles and
+    workspace URIs outside the JSONL transcript. Re-reading only when the db,
+    its WAL, or ``history.jsonl`` changes keeps no-op passes cheap.
+    """
+    stamp = _agy_meta_stamp()
+    if stamp == "-|-|-":
+        return 0
+    if storage.meta_get(db, "agy_meta_stamp") == stamp:
+        return 0
+    storage.meta_set(db, "agy_meta_stamp", stamp)
+
+    meta_map = preloaded if preloaded is not None else _load_agy_meta()
+    if not meta_map:
+        return 0
+    rows = db.execute(
+        "SELECT path, sid, project, cli_name FROM files WHERE sid IS NOT NULL"
+    ).fetchall()
+    changed = 0
+    for fpath, sid, current_proj, current_name in rows:
+        info = meta_map.get(sid)
+        if not info:
+            continue
+        want_name = info.get("title")
+        if want_name and want_name != current_name:
+            db.execute("UPDATE files SET cli_name=? WHERE path=?", (want_name, fpath))
+            changed += 1
+        want_proj = info.get("project")
+        if want_proj and not current_proj:
+            db.execute("UPDATE files SET project=? WHERE path=?", (want_proj, fpath))
+            db.execute(
+                "UPDATE msgs SET project=? WHERE path=? AND coalesce(project,'')=''",
+                (want_proj, fpath),
+            )
+    return changed
 
 
 def sync_codex_names(db: sqlite3.Connection) -> int:
@@ -173,7 +280,7 @@ def ingest(
     # Newer Claude Code writes subagent turns to `<session>/subagents/*.jsonl`
     # instead of flagging them with isSidechain in the main transcript. Same
     # meaning, so the same `/sub` role suffix, which keeps the role filter honest.
-    sidechain = "subagents" in path.parts
+    sidechain = "subagents" in path.parts or bool(meta.get("sidechain"))
     cli_name = meta.get("cli_name")
     fallback_session = meta.get("sid") or path.stem
     sid = meta.get("sid")

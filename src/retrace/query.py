@@ -19,6 +19,8 @@ from __future__ import annotations
 import re
 import sqlite3
 
+from . import config
+
 #: If the query uses any of these it is FTS5 syntax and is passed through as-is.
 OPS = re.compile(r'"|\bAND\b|\bOR\b|\bNOT\b|\bNEAR\s*\(|\^|:')
 
@@ -95,7 +97,7 @@ def search(
 ) -> list[dict]:
     where = ["msgs_fts MATCH ?"]
     params: list = [prep_query(query, prefix=not exact)]
-    if source in ("claude", "codex"):
+    if source in config.SOURCES:
         where.append("m.source=?"); params.append(source)
     if role and role != "all":
         # LIKE, so Claude sidechain turns (user/sub) still count as user turns
@@ -146,7 +148,7 @@ def project_rows(
     limit: int | None = None,
 ) -> list[dict]:
     where, params = ["coalesce(project,'') <> ''"], []
-    if source in ("claude", "codex"):
+    if source in config.SOURCES:
         where.append("source=?"); params.append(source)
     if exact:
         where.append("project=?"); params.append(exact)
@@ -202,7 +204,7 @@ def session_rows(
         where.append("m.project=?"); params.append(project)
     elif project:
         where.append("m.project LIKE ?"); params.append(f"%{project}%")
-    if source in ("claude", "codex"):
+    if source in config.SOURCES:
         where.append("m.source=?"); params.append(source)
     if contains:
         where.append(
@@ -358,7 +360,7 @@ def message_feed(
         return []
     where = ["msgs_fts MATCH ?"]
     params: list = [prep_query(q, prefix=True)]
-    if source in ("claude", "codex"):
+    if source in config.SOURCES:
         where.append("m.source=?"); params.append(source)
     if role in ("user", "assistant"):
         where.append("m.role LIKE ?"); params.append(f"%{role}%")

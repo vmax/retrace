@@ -319,7 +319,7 @@ def cmd_browse(args):
 # --------------------------------------------------------------------- parser
 
 def add_filters(p):
-    p.add_argument("--source", choices=["claude", "codex"])
+    p.add_argument("--source", choices=list(config.SOURCES))
     p.add_argument("--project")
     p.add_argument("--no-index", action="store_true", help="skip the freshness pass")
     p.add_argument("--no-color", action="store_true")
@@ -328,7 +328,7 @@ def add_filters(p):
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="retrace",
-        description="Search, browse and manage local Claude Code / Codex CLI sessions.",
+        description="Search, browse and manage local Claude Code / Codex / Antigravity CLI sessions.",
         epilog="run `retrace` with no arguments for the interactive browser",
     )
     ap.add_argument("--version", action="version", version=f"retrace {__version__}")
@@ -385,7 +385,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_filters(p)
     p.set_defaults(fn=cmd_show)
 
-    p = sub.add_parser("resume", help="hand the session back to claude/codex")
+    p = sub.add_parser("resume", help="hand the session back to claude/codex/agy")
     p.add_argument("session", nargs="?", default="")
     p.add_argument("--dry-run", action="store_true")
     add_filters(p)
@@ -414,9 +414,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_excluded)
 
     p = sub.add_parser("summarize", aliases=["sum"],
-                       help="summarise a session with claude/codex")
+                       help="summarise a session with claude/codex/agy")
     p.add_argument("session", nargs="?", default="")
-    p.add_argument("--with", dest="with_", choices=["auto", "claude", "codex"],
+    p.add_argument("--with", dest="with_", choices=["auto", *config.SOURCES],
                    default="auto")
     p.add_argument("--prompt")
     p.add_argument("--label", action="store_true",

@@ -18,7 +18,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import DataTable, Footer, Input, Static
 
-from .. import actions, query, sessions, storage
+from .. import actions, config, query, sessions, storage
 from ..query import ROLE_CYCLE
 from .screens import ActionMenu, ConfirmDelete, RenameSession, TextScreen
 
@@ -45,7 +45,7 @@ HELP = """\
   ctrl+p          action menu: one letter each — r read, s summarise,
                   l label, p print, d delete
   ctrl+s          read the whole session in $PAGER, positioned on the hit
-  alt+s           summarise the session with claude/codex
+  alt+s           summarise the session with claude/codex/agy
   ctrl+r          label the session (stored by retrace; the transcript is not touched)
   f8              delete the session (confirms first) — or ctrl+p d
   ctrl+o          print the selected message to stdout and quit
@@ -57,7 +57,7 @@ HELP = """\
 
 [b]Filtering[/b]
   alt+p           switch between folder and session level
-  alt+a/c/x       source: all / claude / codex
+  alt+a/c/x/g     source: all / claude / codex / agy
   alt+u           cycle role: any → user → assistant
   alt+d           flip newest ⇄ oldest
   alt+e           show/hide a collapsed initial prompt in the preview
@@ -125,9 +125,10 @@ class RetraceApp(App):
         # in it, alt+x, alt+u and alt+d fell off the end at 118 columns and simply
         # did not exist as far as a user could tell. The status line is ours, it
         # already reports the current scope, and it can trim to fit on purpose.
-        Binding("alt+a", "source('all')", "both", show=False),
+        Binding("alt+a", "source('all')", "all", show=False),
         Binding("alt+c", "source('claude')", "claude", show=False),
         Binding("alt+x", "source('codex')", "codex", show=False),
+        Binding("alt+g", "source('agy')", "agy", show=False),
         Binding("alt+u", "cycle_role", "role", show=False),
         Binding("alt+d", "flip_sort", "order", show=False),
         Binding("alt+e", "toggle_initial_prompt", "initial prompt", show=False),
@@ -308,7 +309,7 @@ class RetraceApp(App):
             self.rows[key] = {"kind": "project", **r}
             table.add_row(
                 (r["last"] or "")[:10],
-                "both" if "," in r["sources"] else r["sources"],
+                r["sources"].replace(",", "+"),
                 str(r["sessions"]), str(r["messages"]), r["project"],
                 key=key,
             )
@@ -388,7 +389,8 @@ class RetraceApp(App):
             )
 
     def update_status(self) -> None:
-        scope = self.source if self.source in ("claude", "codex") else "claude+codex"
+        scope = (self.source if self.source in config.SOURCES
+                 else "+".join(config.SOURCES))
         if self.role in ("user", "assistant"):
             scope += f" {self.role}"
         if self.project:
@@ -423,8 +425,10 @@ class RetraceApp(App):
             legend.append("alt+c claude")
         if self.source != "codex":
             legend.append("alt+x codex")
+        if self.source != "agy":
+            legend.append("alt+g agy")
         if self.source != "all":
-            legend.append("alt+a both")
+            legend.append("alt+a all")
         if self.view != "projects":
             cur = self.role if self.role in ROLE_CYCLE else "all"
             nxt = ROLE_CYCLE[(ROLE_CYCLE.index(cur) + 1) % len(ROLE_CYCLE)]

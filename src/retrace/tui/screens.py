@@ -126,7 +126,7 @@ class TextScreen(ModalScreen[str | None]):
 MENU = [
     ("enter", "activate", "resume the session"),
     ("r", "pager", "read it in $PAGER"),
-    ("s", "summarize", "summarise with claude/codex"),
+    ("s", "summarize", "summarise with claude/codex/agy"),
     ("l", "rename", "label it"),
     ("p", "print_message", "print the message and quit"),
     ("d", "delete", "delete… (confirms first)"),
