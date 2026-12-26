@@ -169,11 +169,19 @@ def summarize_session(db, r: dict, which: str = "auto", prompt: str | None = Non
 
 def pager_argv(jump: int = 1) -> list[str] | None:
     parts = shlex.split(config.pager_spec())
-    if not parts or not shutil.which(parts[0]):
+    if not parts:
+        return None
+    parts[0] = os.path.expanduser(os.path.expandvars(parts[0]))
+    if not shutil.which(parts[0]):
         return None
     if os.path.basename(parts[0]) == "less":
         parts += ["-R", f"+{jump}"]      # -R/+N are less-specific, not universal
     return parts
+
+
+def pager_is_less() -> bool:
+    argv = pager_argv()
+    return bool(argv) and os.path.basename(argv[0]) == "less"
 
 
 def page(text: str, jump: int = 1, fallback=None) -> None:
@@ -190,7 +198,16 @@ def page(text: str, jump: int = 1, fallback=None) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
         try:
-            subprocess.run(argv + [tmp])
+            if os.path.basename(argv[0]) == "less":
+                subprocess.run(argv + [tmp])
+            else:
+                # Non-less pagers may read a filename argument (bat, more) or
+                # ignore argv and read stdin (e.g. a glow wrapper like mdpager.sh).
+                # Providing both lets either style work without hanging on tty
+                # stdin; if the pager spec already passes `-`, omit the filename.
+                cmd = argv if "-" in argv[1:] else argv + [tmp]
+                with open(tmp, "rb") as fin:
+                    subprocess.run(cmd, stdin=fin)
         except OSError as e:
             raise ActionError(f"could not run {argv[0]}: {e}") from e
     finally:

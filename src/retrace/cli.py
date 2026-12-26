@@ -176,8 +176,12 @@ def cmd_show(args):
     pal = render.palette(args.no_color)
     db = _open(args)
     r = _resolve(db, args.session, pal, args)
-    text, _ = sessions.render_session(db, r, palette=pal.as_tuple())
-    if sys.stdout.isatty() and not args.no_pager:
+    paging = sys.stdout.isatty() and not args.no_pager
+    # Non-less pagers (glow/mdpager, bat) parse plain text or Markdown and choke
+    # on raw ANSI escapes.
+    plain = paging and not actions.pager_is_less()
+    text, _ = sessions.render_session(db, r, plain=plain, palette=pal.as_tuple())
+    if paging:
         actions.page(text)
     else:
         sys.stdout.write(text)

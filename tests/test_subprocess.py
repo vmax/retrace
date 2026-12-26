@@ -244,6 +244,26 @@ def test_pager_nonzero_exit_is_not_fatal(stubs, monkeypatch):
     actions.page("x")            # a user quitting the pager is not an error
 
 
+def test_stdin_only_pager_receives_text_on_stdin(stubs, monkeypatch):
+    """Wrappers like mdpager.sh (`glow -p -w 100 -`) ignore argv and read stdin."""
+    p = stubs.install("mdpager.sh", "sys.exit(0)")
+    monkeypatch.setenv("PAGER", f"$MYBIN/{p.name}")
+    monkeypatch.setenv("MYBIN", str(p.parent))
+    actions.page("# Session\n\nrendered markdown\n", jump=5)
+    call = stubs.calls("mdpager.sh")[0]
+    assert call["stdin"] == "# Session\n\nrendered markdown\n"
+    assert "-R" not in call["argv"]
+
+
+def test_pager_with_explicit_dash_omits_tempfile_arg(stubs, monkeypatch):
+    stubs.install("glow", "sys.exit(0)")
+    monkeypatch.setenv("RETRACE_PAGER", "glow -p -w 100 -")
+    actions.page("hello markdown\n")
+    call = stubs.calls("glow")[0]
+    assert call["argv"][1:] == ["-p", "-w", "100", "-"]
+    assert call["stdin"] == "hello markdown\n"
+
+
 # --------------------------------------------------- hostile environment values
 
 @pytest.mark.parametrize("value", ["-1", "0", "not-a-number", ""])
