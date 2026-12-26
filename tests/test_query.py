@@ -206,3 +206,42 @@ def test_sessions_named_honours_filters(indexed):
 
 def test_sessions_named_empty_input(indexed):
     assert query.sessions_named(indexed, "   ") == []
+
+
+def test_prep_query_quotes_colons_except_text_column(indexed):
+    assert query.prep_query("localhost:8080") == '"localhost:8080"'
+    assert query.prep_query("https://example.com") == '"https://example.com"'
+    assert query.prep_query("text:ipsec") == "text:ipsec"
+    # must not raise BadQuery on colons
+    assert query.search(indexed, "localhost:8080") == []
+
+
+def test_clean_title_and_bootstrap_strip_system_reminders():
+    raw = "<system-reminder>" + ("x" * 3000) + "</system-reminder>\nfix the bug"
+    assert query.clean_title(raw) == "fix the bug"
+    assert not query.is_initial_bootstrap_text(raw)
+
+
+def test_titles_look_past_many_wrapper_messages(db, env):
+    from retrace import indexer
+    msgs = [claude_msg("user", f"<command-name>/cmd{i}</command-name>", session="wrap")
+            for i in range(10)]
+    msgs.append(claude_msg("user", "real prompt after wrappers", session="wrap"))
+    jsonl(env["claude"] / "-w" / "w.jsonl", msgs)
+    indexer.index(db)
+    assert query.session_rows(db)[0]["title"] == "real prompt after wrappers"
+
+
+def test_session_search_feed_groups_hits_by_session(db, env):
+    from retrace import indexer
+    jsonl(env["claude"] / "-g" / "g.jsonl", [
+        claude_msg("user", "docker build step 1", session="s-many", ts="2026-07-01T10:00:00Z"),
+        claude_msg("assistant", "docker build step 2", session="s-many", ts="2026-07-01T10:01:00Z"),
+        claude_msg("user", "docker build step 3", session="s-many", ts="2026-07-01T10:02:00Z"),
+    ])
+    jsonl(env["claude"] / "-g2" / "g2.jsonl", [
+        claude_msg("user", "docker compose up", session="s-one", ts="2026-07-01T09:00:00Z"),
+    ])
+    indexer.index(db)
+    grouped = query.session_search_feed(db, "docker")
+    assert [(r["session"], r["hits"]) for r in grouped] == [("s-many", 3), ("s-one", 1)]

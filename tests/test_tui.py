@@ -937,3 +937,178 @@ async def test_a_name_match_is_still_resumable(db, env):
         await pilot.pause()
     what, row = app.return_value
     assert what == "resume" and row["session"] == "n2"
+
+
+# ----------------------------------------- system-reminders, collapse & UX fixes
+
+async def test_preview_hides_system_reminders_even_from_preexisting_index(db, env):
+    """Rows already in the DB with <system-reminder> must stay hidden in the
+    right preview pane by default and appear only when expanded via alt+e."""
+    p = env["claude"] / "-sr" / "sr.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text("")
+    rows = [
+        ("k1", "claude", "sr-sess", "/work/sr", "user", "2026-07-01T10:00:00Z",
+         str(p), 1, "<system-reminder>\nHIDDEN-LEAD\n</system-reminder>"),
+        ("k2", "claude", "sr-sess", "/work/sr", "user", "2026-07-01T10:00:01Z",
+         str(p), 2, "real question\n<system-reminder>HIDDEN-INLINE</system-reminder>"),
+        ("k3", "claude", "sr-sess", "/work/sr", "assistant", "2026-07-01T10:00:02Z",
+         str(p), 3, "real answer"),
+        ("k4", "claude", "sr-sess", "/work/sr", "user", "2026-07-01T10:00:03Z",
+         str(p), 4, "<system-reminder>HIDDEN-MID</system-reminder>"),
+    ]
+    for r in rows:
+        cur = db.execute(
+            "INSERT INTO msgs(entry_key,source,session,project,role,ts,path,line,text) "
+            "VALUES(?,?,?,?,?,?,?,?,?)", r,
+        )
+        db.execute("INSERT INTO msgs_fts(rowid,text) VALUES(?,?)", (cur.lastrowid, r[8]))
+    db.commit()
+
+    app = app_for(db)
+    async with app.run_test() as pilot:
+        await settle(pilot)
+        preview = text_of(app.query_one("#preview-content"))
+        assert "real question" in preview and "real answer" in preview
+        assert "HIDDEN-LEAD" not in preview
+        assert "HIDDEN-INLINE" not in preview
+        assert "HIDDEN-MID" not in preview
+        assert "system/wrapper message hidden" in preview
+
+        await pilot.press("alt+e")
+        await pilot.pause()
+        raw = text_of(app.query_one("#preview-content"))
+        assert "HIDDEN-LEAD" in raw
+        assert "HIDDEN-INLINE" in raw
+        assert "alt+e to collapse" in raw
+
+
+def test_collapse_keeps_assistant_reply_for_non_preamble_long_prompt():
+    messages = [
+        ("user", "", 1, "Here is my stack trace: " + "x" * 2_500),
+        ("assistant", "", 2, "The root cause is a nil pointer."),
+        ("user", "", 3, "thanks, commit it"),
+    ]
+    # Only the long user prompt collapses; the assistant's real reply stays visible.
+    assert RetraceApp._initial_prompt_end(messages) == 1
+
+
+def test_collapse_hides_leading_developer_and_environment_wrappers():
+    messages = [
+        ("developer", "", 1, "<permissions instructions>sandbox</permissions instructions>"),
+        ("user", "", 2, "<environment_context><cwd>/w</cwd></environment_context>"),
+        ("user", "", 3, "short real question"),
+    ]
+    assert RetraceApp._initial_prompt_end(messages) == 2
+
+
+def test_highlight_uses_exact_matched_term_lengths():
+    text = highlight("db is broken during migration", 0, "db migration")
+    spans = [(s.start, s.end) for s in text.spans if s.style == "bold yellow"]
+    assert spans == [(0, 2), (20, 29)]
+
+
+async def test_rich_markup_in_titles_and_summaries_does_not_crash(db, env, stubs):
+    from retrace import indexer
+    from conftest import claude_msg, jsonl
+
+    jsonl(env["claude"] / "-m" / "m.jsonl", [
+        claude_msg("user", "[WIP] fix [/api] array[0] handling", session="markup-1"),
+    ])
+    indexer.index(db)
+    stubs.install("claude", "sys.stdout.write('Summary: fixed [WIP] and [/api] route.')")
+
+    app = app_for(db)
+    async with app.run_test() as pilot:
+        await settle(pilot)
+        await pilot.press("ctrl+p")
+        await pilot.pause()
+        assert isinstance(app.screen, ActionMenu)
+        await pilot.press("escape")
+        await pilot.pause()
+
+        await pilot.press("f8")
+        await pilot.pause()
+        assert isinstance(app.screen, ConfirmDelete)
+        await pilot.press("escape")
+        await pilot.pause()
+
+        await pilot.press("alt+s")
+        content = None
+        for _ in range(300):
+            await pilot.pause(0.05)
+            if len(app.screen_stack) > 1:
+                found = app.screen_stack[-1].query("#text-content")
+                if found:
+                    content = found.first()
+                    break
+        assert content is not None
+        assert "[/api]" in text_of(content)
+
+
+async def test_ctrl_g_groups_search_hits_by_session(db, env):
+    from retrace import indexer
+    from conftest import claude_msg, jsonl
+
+    jsonl(env["claude"] / "-g1" / "a.jsonl", [
+        claude_msg("user", "alpha needle one", session="g1", ts="2026-07-01T10:00:00Z"),
+        claude_msg("assistant", "alpha needle two", session="g1", ts="2026-07-01T10:01:00Z"),
+    ])
+    jsonl(env["claude"] / "-g2" / "b.jsonl", [
+        claude_msg("user", "alpha needle three", session="g2", ts="2026-07-01T09:00:00Z"),
+    ])
+    indexer.index(db)
+
+    app = app_for(db, query_text="needle")
+    async with app.run_test() as pilot:
+        await settle(pilot)
+        assert len(app.rows) == 3
+        await pilot.press("ctrl+g")
+        await settle(pilot)
+        assert app.group_sessions is True
+        assert len(app.rows) == 2
+        assert "matching sessions" in text_of(app.query_one("#status"))
+
+
+async def test_preview_scroll_and_focus_search_keys(indexed):
+    app = app_for(indexed)
+    async with app.run_test() as pilot:
+        await settle(pilot)
+        before = app.current()["session"]
+        await pilot.press("shift+down")
+        await pilot.press("shift+up")
+        await pilot.pause()
+        assert app.current()["session"] == before
+
+        app.query_one("#table").focus()
+        await pilot.pause()
+        await pilot.press("ctrl+l")
+        await pilot.pause()
+        assert app.focused.id == "q"
+
+
+async def test_rename_preserves_cursor_position(indexed):
+    app = app_for(indexed)
+    async with app.run_test() as pilot:
+        await settle(pilot)
+        await pilot.press("down")
+        await pilot.pause()
+        target = app.current()["session"]
+        assert app.query_one("#table").cursor_row == 1
+
+        await pilot.press("ctrl+r")
+        await pilot.pause()
+        await pilot.press(*"stay here")
+        await pilot.press("enter")
+        await settle(pilot)
+        assert app.current()["session"] == target
+        assert app.query_one("#table").cursor_row == 1
+
+
+async def test_untruncated_filtered_search_status_does_not_claim_truncation(indexed):
+    app = app_for(indexed, query_text="c", source="codex")
+    async with app.run_test() as pilot:
+        await settle(pilot)
+        status = text_of(app.query_one("#status"))
+        assert "matching messages" in status
+        assert " of " not in status

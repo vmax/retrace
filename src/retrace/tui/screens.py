@@ -6,6 +6,7 @@ prompt written to ``/dev/tty``.
 
 from __future__ import annotations
 
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -36,10 +37,10 @@ class ConfirmDelete(ModalScreen[str | None]):
         r = self.row
         with Vertical(id="dialog"):
             yield Label("Delete this session?", id="dialog-title")
-            yield Static(f"[b]{r['title'][:100]}[/b]")
-            yield Static(f"{r['source']}  {r['session']}  {r['n']} messages")
+            yield Static(Text(r["title"][:100], style="bold"))
+            yield Static(Text(f"{r['source']}  {r['session']}  {r['n']} messages"))
             for p in self.paths:
-                yield Static(f"  {p}", classes="path")
+                yield Static(Text(f"  {p}"), classes="path")
             yield Static(
                 "[b red]Deleting the transcript is irreversible - "
                 "it is the only copy of this conversation.[/]"
@@ -75,11 +76,13 @@ class RenameSession(ModalScreen[str | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
             yield Label("Label this session", id="dialog-title")
-            yield Static(f"{self.row['source']}  {self.row['session']}")
+            yield Static(Text(self.row["title"][:100], style="bold"))
+            yield Static(Text(f"{self.row['source']}  {self.row['session']}", style="dim"))
             yield Static("[dim]stored in retrace's database; "
                          "the transcript is not touched[/]")
             yield Input(value=self.current, placeholder="empty to clear",
                         id="label-input")
+            yield Static("[dim]enter save  ·  esc cancel  ·  empty clears label[/]")
 
     def on_mount(self) -> None:
         self.query_one("#label-input", Input).focus()
@@ -99,17 +102,19 @@ class TextScreen(ModalScreen[str | None]):
         Binding("l", "label", "save as label"),
     ]
 
-    def __init__(self, title: str, body: str, offer_label: bool = False):
+    def __init__(self, title: str, body: str, offer_label: bool = False,
+                 markup: bool = False):
         super().__init__()
         self.title_text = title
         self.body = body
         self.offer_label = offer_label
+        self.markup = markup
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
-            yield Label(self.title_text, id="dialog-title")
+            yield Label(Text(self.title_text), id="dialog-title")
             with VerticalScroll(id="text-body"):
-                yield Static(self.body, id="text-content")
+                yield Static(self.body, id="text-content", markup=self.markup)
             hint = "esc close" + ("  ·  l save as label" if self.offer_label else "")
             yield Static(f"[dim]{hint}[/]")
 
@@ -129,6 +134,7 @@ MENU = [
     ("s", "summarize", "summarise with claude/codex/agy"),
     ("l", "rename", "label it"),
     ("p", "print_message", "print the message and quit"),
+    ("e", "toggle_initial_prompt", "expand/collapse initial & system text"),
     ("d", "delete", "delete… (confirms first)"),
 ]
 
@@ -147,20 +153,25 @@ class ActionMenu(ModalScreen[str | None]):
         for key, action, label in MENU if key != "enter"
     ]
 
-    def __init__(self, row: dict):
+    def __init__(self, row: dict, row_kind: str = "session"):
         super().__init__()
         self.row = row
+        self.row_kind = row_kind
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog", classes="menu"):
             yield Label("Actions", id="dialog-title")
-            yield Static(f"[b]{self.row['title'][:100]}[/b]")
-            yield Static(f"[dim]{self.row['source']}  {self.row['session']}[/]")
-            yield OptionList(
-                *[Option(f"[b]{'⏎' if key == 'enter' else key}[/b]  {label}", id=action)
-                  for key, action, label in MENU],
-                id="menu",
-            )
+            yield Static(Text(self.row["title"][:100], style="bold"))
+            yield Static(Text(f"{self.row['source']}  {self.row['session']}", style="dim"))
+            options = []
+            for key, action, label in MENU:
+                if action == "print_message" and self.row_kind != "message":
+                    label = "print the session and quit"
+                options.append(Option(
+                    f"[b]{'⏎' if key == 'enter' else key}[/b]  {label}",
+                    id=action,
+                ))
+            yield OptionList(*options, id="menu")
 
     def on_mount(self) -> None:
         self.query_one("#menu", OptionList).focus()

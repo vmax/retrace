@@ -5,12 +5,12 @@ build-backend = "hatchling.build"
 [project]
 name = "retrace"
 version = "0.1.0"
-description = "Local full-text search, browsing and lifecycle management for Claude Code and Codex CLI session transcripts"
+description = "Local full-text search, browsing and lifecycle management for Claude Code, Codex and Antigravity CLI session transcripts"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 authors = [{ name = "Max Vorobev" }]
-keywords = ["claude-code", "codex", "cli", "search", "sqlite", "fts5", "textual", "tui"]
+keywords = ["claude-code", "codex", "antigravity", "agy", "cli", "search", "sqlite", "fts5", "textual", "tui"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",

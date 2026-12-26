@@ -79,16 +79,20 @@ treated as a prefix, so results appear while you type.
 | key | action |
 |---|---|
 | <kbd>Enter</kbd> | resume the session (on a folder row: descend into it) |
-| <kbd>Ctrl</kbd>+<kbd>P</kbd> | action menu: <kbd>R</kbd> read, <kbd>S</kbd> summarise, <kbd>L</kbd> label, <kbd>P</kbd> print, <kbd>D</kbd> delete |
+| <kbd>Ctrl</kbd>+<kbd>P</kbd> | action menu: <kbd>R</kbd> read, <kbd>S</kbd> summarise, <kbd>L</kbd> label, <kbd>P</kbd> print, <kbd>E</kbd> expand/collapse, <kbd>D</kbd> delete |
 | <kbd>Ctrl</kbd>+<kbd>S</kbd> | read the whole session in `$PAGER`, positioned on the hit |
 | <kbd>Alt</kbd>+<kbd>S</kbd> | summarise it with claude/codex/agy |
 | <kbd>Ctrl</kbd>+<kbd>R</kbd> | rename (label) the session |
 | <kbd>Ctrl</kbd>+<kbd>P</kbd> <kbd>D</kbd> or <kbd>F8</kbd> | delete the session (confirmation dialog) |
-| <kbd>Ctrl</kbd>+<kbd>O</kbd> | print the selected message and exit |
+| <kbd>Ctrl</kbd>+<kbd>O</kbd> | print the selected message or session and exit |
 | <kbd>Alt</kbd>+<kbd>P</kbd> | switch between folder and session level |
 | <kbd>Alt</kbd>+<kbd>A</kbd> / <kbd>Alt</kbd>+<kbd>C</kbd> / <kbd>Alt</kbd>+<kbd>X</kbd> / <kbd>Alt</kbd>+<kbd>G</kbd> | source: all / claude / codex / agy |
 | <kbd>Alt</kbd>+<kbd>U</kbd> | cycle role filter: any → user → assistant |
 | <kbd>Alt</kbd>+<kbd>D</kbd> | flip newest ⇄ oldest |
+| <kbd>Ctrl</kbd>+<kbd>G</kbd> | group/ungroup search hits by session |
+| <kbd>Alt</kbd>+<kbd>E</kbd> | expand/collapse initial preambles and system wrappers in preview |
+| <kbd>Shift</kbd>+<kbd>↑</kbd> / <kbd>Shift</kbd>+<kbd>↓</kbd> | scroll the preview pane without leaving search |
+| <kbd>Ctrl</kbd>+<kbd>L</kbd> | focus the search box |
 | <kbd>Escape</kbd> | clear the query, then the filters — never exits |
 | <kbd>Ctrl</kbd>+<kbd>Q</kbd> | quit |
 | <kbd>F1</kbd> | key help |

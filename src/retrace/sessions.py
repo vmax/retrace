@@ -156,6 +156,30 @@ def messages(db: sqlite3.Connection, session: str):
     ).fetchall()
 
 
+def preview_messages(
+    db: sqlite3.Connection,
+    session: str,
+    *,
+    limit: int | None = 80,
+    max_chars: int = 4_000,
+):
+    """Bounded message slice for the browser preview pane.
+
+    Loading every full 24KB body of a 500-message session on every arrow key
+    pulls megabytes from SQLite just to show the first dozen messages.
+    Returns ``(role, ts, line, text_prefix, full_length)`` tuples.
+    """
+    sql = (
+        "SELECT role, ts, line, substr(text, 1, ?), length(text) "
+        "FROM msgs WHERE session=? ORDER BY path, line"
+    )
+    params: list = [max_chars, session]
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(limit)
+    return db.execute(sql, params).fetchall()
+
+
 def render_session(db: sqlite3.Connection, r: dict, mark_line: int | None = None,
                    plain: bool = False, palette=None):
     """Render a whole session as text.
@@ -187,17 +211,27 @@ def render_session(db: sqlite3.Connection, r: dict, mark_line: int | None = None
 
 
 def context_around(db: sqlite3.Connection, msg_id: int, before: int = 2, after: int = 6):
-    """The rows around one message - the preview pane's content."""
+    """The rows around one message - the preview pane's content.
+
+    Queries by adjacent indexed rows rather than ``line BETWEEN line-N AND line+M``:
+    ``line`` is the raw JSONL line number, and real transcripts routinely have
+    dozens of unindexed tool/event lines between consecutive conversation turns.
+    """
     row = db.execute(
         "SELECT source,session,project,path,line FROM msgs WHERE id=?", (msg_id,)
     ).fetchone()
     if not row:
         return None, []
     src, sess, proj, path, line = row
-    rows = db.execute(
-        "SELECT role,ts,line,text FROM msgs WHERE path=? AND line BETWEEN ? AND ? "
-        "ORDER BY line",
-        (path, line - before, line + after),
+    prev = db.execute(
+        "SELECT role,ts,line,text FROM msgs WHERE path=? AND line < ? "
+        "ORDER BY line DESC LIMIT ?",
+        (path, line, max(0, before)),
+    ).fetchall()
+    nxt = db.execute(
+        "SELECT role,ts,line,text FROM msgs WHERE path=? AND line >= ? "
+        "ORDER BY line ASC LIMIT ?",
+        (path, line, max(0, after) + 1),
     ).fetchall()
     head = {"source": src, "session": sess, "project": proj, "path": path, "line": line}
-    return head, rows
+    return head, list(reversed(prev)) + nxt

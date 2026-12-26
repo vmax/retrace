@@ -108,7 +108,7 @@ def cmd_search(args):
     # the strongest match there is, and FTS5 cannot see names at all.
     named = query.sessions_named(db, args.query, source=args.source,
                                  project=args.project, limit=10)
-    if named and not args.sessions:
+    if named:
         print(f"{pal.bold}{len(named)} session(s) named like that:{pal.off}")
         print(render.session_list(named, pal))
         print()
@@ -121,7 +121,7 @@ def cmd_search(args):
                                               "path": r["path"]})
             a["n"] += 1
             a["score"] += r["score"]
-            a["ts"] = min(a["ts"] or "", r["ts"] or "") or a["ts"]
+            a["ts"] = max(a["ts"] or "", r["ts"] or "") or a["ts"]
         for sess, a in sorted(agg.items(), key=lambda kv: kv[1]["score"]):
             print(f"{pal.bold}{a['source']:6} {sess}{pal.off}  {a['n']} hits  "
                   f"{pal.dim}{(a['ts'] or '')[:19]}  {a['project']}{pal.off}")
@@ -311,7 +311,9 @@ def cmd_browse(args):
     if not args.no_index:
         indexer.auto_index(db)
     if not db.execute("SELECT 1 FROM msgs LIMIT 1").fetchone():
-        _die("index is empty - run: retrace index")
+        if args.no_index:
+            _die("index is empty - run: retrace index")
+        _die("index is empty (no transcripts found) - check RETRACE_*_ROOT or run: retrace index")
     from .tui.app import run_app
     raise SystemExit(run_app(db, args) or 0)
 

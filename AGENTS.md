@@ -165,9 +165,10 @@ releases. So:
 
 ## Query semantics worth keeping
 
-- **Quote every token.** Bare `haproxy.cfg` or `kube-proxy` is a *syntax error*
-  in FTS5, not a zero-result query. If the input contains `AND OR NOT NEAR( ^ :`
-  or a quote, it is passed through as FTS5 syntax verbatim.
+- **Quote every token.** Bare `haproxy.cfg`, `kube-proxy`, or `localhost:8080`
+  is a *syntax error* in FTS5, not a zero-result query. If the input contains
+  `AND OR NOT NEAR( ^ text:` or a quote, it is passed through as FTS5 syntax
+  verbatim.
 - **Prefix mode by default.** A half-typed word is a prefix: `"mik"` matches
   nothing, `"mik"*` matches `mikrotik`. Exact matching in a live search box
   returns zero results until you finish the word. `search --exact` opts out.

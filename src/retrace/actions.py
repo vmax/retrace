@@ -79,11 +79,16 @@ def do_resume(r: dict, dry_run: bool = False) -> None:
     cwd = resume_cwd(r)
     if dry_run:
         return
+    if not shutil.which(argv[0]):
+        raise ActionError(
+            f"{argv[0]} not on PATH - override with "
+            f"RETRACE_{r['source'].upper()}_RESUME='...{{id}}...'"
+        )
     if cwd:
         os.chdir(cwd)
     try:
         os.execvp(argv[0], argv)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, PermissionError) as e:
         raise ActionError(
             f"{argv[0]} not on PATH - override with "
             f"RETRACE_{r['source'].upper()}_RESUME='...{{id}}...'"

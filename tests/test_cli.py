@@ -309,6 +309,14 @@ def test_search_matching_nothing_at_all_says_so(indexed, capsys):
     assert "nothing matched" in capsys.readouterr().err
 
 
+def test_search_sessions_mode_includes_named_sessions(indexed, capsys):
+    sessions.set_label(indexed, "codex-real-id", "unique-session-label")
+    cli.main(["s", "unique-session-label", "--sessions"])
+    out = capsys.readouterr().out
+    assert "1 session(s) named like that" in out
+    assert "unique-session-label" in out
+
+
 def test_cli_agy_source_filter_and_summarize(indexed, env, stubs, capsys):
     from conftest import agy_assistant, agy_summaries_db, agy_transcript_path, agy_user, jsonl
 

@@ -9,6 +9,8 @@ which is the only place `suspend()` is called.
 
 from __future__ import annotations
 
+import os
+import re
 import sqlite3
 
 from rich.text import Text
@@ -36,6 +38,8 @@ HELP = """\
 [b]Navigating[/b]
   type            search message text (every word is a prefix)
   up/down/pgup    move the selection
+  shift+up/down   scroll the preview pane without leaving search
+  ctrl+l          focus the search box
   enter           resume the selected session — on a folder row, descend into it
   escape          clear the query, then the filters — never exits
   ctrl+q          quit
@@ -43,24 +47,25 @@ HELP = """\
 
 [b]Acting on the selection[/b]
   ctrl+p          action menu: one letter each — r read, s summarise,
-                  l label, p print, d delete
+                  l label, p print, e expand/collapse, d delete
   ctrl+s          read the whole session in $PAGER, positioned on the hit
   alt+s           summarise the session with claude/codex/agy
   ctrl+r          label the session (stored by retrace; the transcript is not touched)
   f8              delete the session (confirms first) — or ctrl+p d
-  ctrl+o          print the selected message to stdout and quit
+  ctrl+o          print the selected message or session to stdout and quit
 
 [b]In the search box[/b]
   ctrl+c          copy · ctrl+x cut · ctrl+v paste · ctrl+u clear · ctrl+w
                   delete word. These belong to the text field, so ctrl+c does
                   not quit while you are typing — ctrl+q does.
 
-[b]Filtering[/b]
+[b]Filtering & collapsing[/b]
   alt+p           switch between folder and session level
   alt+a/c/x/g     source: all / claude / codex / agy
   alt+u           cycle role: any → user → assistant
   alt+d           flip newest ⇄ oldest
-  alt+e           show/hide a collapsed initial prompt in the preview
+  ctrl+g          group/ungroup search hits by session
+  alt+e           expand/collapse initial preambles & system wrappers in preview
   … title         session starts with a collapsed setup section
 
 [b]What is indexed[/b]
@@ -132,6 +137,8 @@ class RetraceApp(App):
         Binding("alt+u", "cycle_role", "role", show=False),
         Binding("alt+d", "flip_sort", "order", show=False),
         Binding("alt+e", "toggle_initial_prompt", "initial prompt", show=False),
+        Binding("ctrl+g", "toggle_group", "group by session", show=False),
+        Binding("ctrl+l", "focus_search", "focus search", show=False),
         # f1, not "?": "?" is a character someone may want to search for, and the
         # search box has focus by default
         Binding("f1,question_mark", "help", "keys"),
@@ -145,6 +152,8 @@ class RetraceApp(App):
         Binding("up", "cursor('up')", show=False),
         Binding("pagedown", "cursor('pagedown')", show=False),
         Binding("pageup", "cursor('pageup')", show=False),
+        Binding("shift+down", "scroll_preview('down')", show=False),
+        Binding("shift+up", "scroll_preview('up')", show=False),
     ]
 
     def __init__(self, db: sqlite3.Connection, *, query_text: str = "",
@@ -169,6 +178,8 @@ class RetraceApp(App):
         self._truncated = False
         self._by_name = False
         self._named = 0
+        self.group_sessions = False
+        self._last_preview_key: str | None = None
         # Presentation state only: opening a bootstrap prompt must not mutate
         # the transcript or leak into another invocation of the browser.
         self.expanded_initial_prompts: set[str] = set()
@@ -212,19 +223,28 @@ class RetraceApp(App):
         {"down": table.action_cursor_down, "up": table.action_cursor_up,
          "pagedown": table.action_page_down, "pageup": table.action_page_up}[direction]()
 
+    def action_scroll_preview(self, direction: str) -> None:
+        pane = self.query_one("#preview", VerticalScroll)
+        delta = 6 if direction == "down" else -6
+        pane.scroll_relative(y=delta, animate=False)
+
+    def action_focus_search(self) -> None:
+        self.query_one("#q", Input).focus()
+
     def action_escape(self) -> None:
         """Clear the query. Never exit - that is ctrl+q."""
         if self.query_text:
             self.query_one("#q", Input).value = ""
             return
         if self.project or self.view == "projects" or self.source != "all" \
-                or self.role != "all":
+                or self.role != "all" or self.group_sessions:
             self.notify("filters cleared · ctrl+q to quit")
             self.project = ""
             self.project_exact = False
             self.view = "sessions"
             self.source = "all"
             self.role = "all"
+            self.group_sessions = False
             self.refresh_rows()
             return
         self.notify("ctrl+q to quit")
@@ -253,28 +273,45 @@ class RetraceApp(App):
             self.project_exact = False
         self.refresh_rows()
 
+    def action_toggle_group(self) -> None:
+        self.group_sessions = not self.group_sessions
+        if self.query_text.strip() and self.view != "projects":
+            self.refresh_rows()
+        else:
+            mode = "grouped by session" if self.group_sessions else "individual messages"
+            self.notify(f"search results: {mode}")
+
     def action_toggle_initial_prompt(self) -> None:
-        """Show or hide the selected session's oversized bootstrap prompt."""
+        """Show or hide collapsed bootstrap preambles and system wrappers."""
         row = self.current_session()
         if row is None:
             self.notify("select a session to toggle its initial prompt")
             return
-        messages = sessions.messages(self.db, row["session"])
-        if self._initial_prompt_end(messages) is None:
-            self.notify("this session has no collapsed initial prompt")
+        messages = sessions.preview_messages(self.db, row["session"])
+        has_collapsible = (
+            self._initial_prompt_end(messages) is not None
+            or any(
+                query.is_wrapper_message(m[0], m[3])
+                or "<system-reminder>" in (m[3] or "")
+                for m in messages
+            )
+        )
+        if not has_collapsible:
+            self.notify("this session has no collapsed initial or system text")
             return
         if row["session"] in self.expanded_initial_prompts:
             self.expanded_initial_prompts.remove(row["session"])
         else:
             self.expanded_initial_prompts.add(row["session"])
-        self.update_preview()
+        self.update_preview(reset_scroll=False)
 
     def action_help(self) -> None:
-        self.push_screen(TextScreen("retrace keys", HELP))
+        self.push_screen(TextScreen("retrace keys", HELP, markup=True))
 
     # -------------------------------------------------------------------- rows
 
-    def refresh_rows(self) -> None:
+    def refresh_rows(self, *, keep_key: str | None = None,
+                     keep_row: int | None = None) -> None:
         """Rebuild the list from the current state."""
         self._debounce = None
         table = self.query_one("#table", DataTable)
@@ -283,6 +320,7 @@ class RetraceApp(App):
         self._truncated = False
         self._total = 0
         self._by_name = False
+        self._named = 0
 
         try:
             if self.view == "projects":
@@ -294,6 +332,14 @@ class RetraceApp(App):
         except query.BadQuery:
             table.add_columns("")
             table.add_row(Text("incomplete query", style="italic"))
+
+        if table.row_count > 0:
+            if keep_key and keep_key in self.rows:
+                idx = list(self.rows).index(keep_key)
+                table.move_cursor(row=idx)
+            elif keep_row is not None:
+                table.move_cursor(row=min(keep_row, table.row_count - 1))
+
         self.update_status()
         self.update_preview()
 
@@ -337,21 +383,28 @@ class RetraceApp(App):
             )
 
     @staticmethod
-    def _session_title(row: dict) -> Text:
+    def _session_title(row: dict, bold: bool = False) -> Text:
         """A compact, visible marker for previews with hidden bootstrap text."""
         title = Text()
         if row.get("has_collapsed_initial"):
             title.append("… ", style="dim")
+        style = "bold" if bold else ""
         if row["label"]:
-            title.append("* ")
-        title.append(row["title"])
+            title.append("* ", style=style)
+        title.append(row["title"], style=style)
         return title
 
     def _fill_messages(self, table: DataTable) -> None:
-        rows = query.message_feed(
-            self.db, self.query_text, source=self.source, role=self.role,
-            project=self.project, project_exact=self.project_exact, sort=self.sort,
-        )
+        if self.group_sessions:
+            rows = query.session_search_feed(
+                self.db, self.query_text, source=self.source, role=self.role,
+                project=self.project, project_exact=self.project_exact, sort=self.sort,
+            )
+        else:
+            rows = query.message_feed(
+                self.db, self.query_text, source=self.source, role=self.role,
+                project=self.project, project_exact=self.project_exact, sort=self.sort,
+            )
         # Sessions *called* this, above the messages that mention it. Additive, not
         # a fallback: as soon as any conversation quotes the name the text search
         # has hits, and the session named that would be the one row missing.
@@ -364,14 +417,16 @@ class RetraceApp(App):
         self._named = len(named)
         self._by_name = bool(named) and not rows
 
-        table.add_columns("when", "cli", "role", "folder", "message")
+        third_col = "hits" if self.group_sessions else "role"
+        last_col = "session / match" if self.group_sessions else "message"
+        table.add_columns("when", "cli", third_col, "folder", last_col)
         for r in named:
             key = f"sess:{r['session']}"
             self.rows[key] = {"kind": "session", **r}
             table.add_row(
                 (r["last"] or "")[:10], r["source"][:6], "session",
                 short_project(r["project"]),
-                Text(("* " if r["label"] else "") + r["title"], style="bold"),
+                self._session_title(r, bold=True),
                 key=key,
             )
         self._total = query.match_count(self.db, self.query_text)
@@ -381,12 +436,26 @@ class RetraceApp(App):
             if key in self.rows:            # defensive: keys are unique per kind
                 continue
             self.rows[key] = {"kind": "message", **r}
-            table.add_row(
-                (r["ts"] or "")[:10], r["source"][:6], (r["role"] or "")[:9],
-                short_project(r["project"]), highlight(r["excerpt"], r["match_at"],
-                                                       self.query_text),
-                key=key,
-            )
+            if self.group_sessions:
+                cell = Text()
+                name = r.get("label") or r.get("cli_name")
+                if name:
+                    if r.get("label"):
+                        cell.append("* ", style="bold")
+                    cell.append(name[:40] + " · ", style="bold")
+                cell.append_text(highlight(r["excerpt"], r["match_at"], self.query_text))
+                table.add_row(
+                    (r["ts"] or "")[:10], r["source"][:6], f"{r['hits']}x",
+                    short_project(r["project"]), cell,
+                    key=key,
+                )
+            else:
+                table.add_row(
+                    (r["ts"] or "")[:10], r["source"][:6], (r["role"] or "")[:9],
+                    short_project(r["project"]), highlight(r["excerpt"], r["match_at"],
+                                                           self.query_text),
+                    key=key,
+                )
 
     def update_status(self) -> None:
         scope = (self.source if self.source in config.SOURCES
@@ -401,9 +470,22 @@ class RetraceApp(App):
             head = f"{shown} folders"
         elif self.query_text.strip():
             msgs = shown - self._named
-            head = f"{msgs} of {self._total} matching messages"
-            if self._truncated:
-                head += " (refine to see more)"
+            filtered = (
+                self.source in config.SOURCES
+                or self.role in ("user", "assistant")
+                or bool(self.project)
+            )
+            if self.group_sessions:
+                head = f"{msgs} matching sessions"
+                if self._truncated:
+                    head += " (refine to see more)"
+            elif self._truncated:
+                if filtered:
+                    head = f"first {msgs} matching messages (refine to see more)"
+                else:
+                    head = f"{msgs} of {self._total} matching messages (refine to see more)"
+            else:
+                head = f"{msgs} matching messages"
             if self._named:
                 head = f"{self._named} named session(s) · " + head
         else:
@@ -433,6 +515,8 @@ class RetraceApp(App):
             cur = self.role if self.role in ROLE_CYCLE else "all"
             nxt = ROLE_CYCLE[(ROLE_CYCLE.index(cur) + 1) % len(ROLE_CYCLE)]
             legend.append(f"alt+u {'any role' if nxt == 'all' else nxt}")
+        if self.view != "projects" and self.query_text.strip():
+            legend.append("ctrl+g " + ("messages" if self.group_sessions else "by session"))
         legend.append("alt+d " + ("newest" if self.sort == "old" else "oldest"))
         legend.append("f1 keys")
         return legend
@@ -443,15 +527,18 @@ class RetraceApp(App):
     def _on_highlight(self) -> None:
         self.update_preview()
 
-    def current(self) -> dict | None:
+    def _current_key(self) -> str | None:
         table = self.query_one("#table", DataTable)
         if table.row_count == 0 or table.cursor_row < 0:
             return None
         try:
-            key = table.coordinate_to_cell_key((table.cursor_row, 0)).row_key.value
+            return table.coordinate_to_cell_key((table.cursor_row, 0)).row_key.value
         except Exception:                      # table mid-rebuild
             return None
-        return self.rows.get(key)
+
+    def current(self) -> dict | None:
+        key = self._current_key()
+        return self.rows.get(key) if key is not None else None
 
     def current_session(self) -> dict | None:
         """The session behind the selection, whatever kind of row it is."""
@@ -462,10 +549,14 @@ class RetraceApp(App):
             return row
         return sessions.session_by_id(self.db, row["session"])
 
-    def update_preview(self) -> None:
+    def update_preview(self, *, reset_scroll: bool = True) -> None:
         """Render the pane beside the list for whatever is selected."""
         pane = self.query_one("#preview-content", Static)
-        row = self.current()
+        key = self._current_key()
+        if reset_scroll and key != self._last_preview_key:
+            self.query_one("#preview", VerticalScroll).scroll_home(animate=False)
+        self._last_preview_key = key
+        row = self.rows.get(key) if key is not None else None
         if row is None:
             pane.update("")
             return
@@ -481,71 +572,169 @@ class RetraceApp(App):
         out.append(f"{row['project']}\n", style="bold")
         out.append(f"{row['sessions']} sessions, {row['messages']} messages "
                    f"- enter to descend\n\n", style="dim")
-        for r in query.session_rows(self.db, limit=40, project=row["project"],
-                                    project_exact=True):
+        shown = query.session_rows(self.db, limit=40, project=row["project"],
+                                   project_exact=True)
+        for r in shown:
             out.append(f"{(r['last'] or '')[:10]}  {r['source'][:6]:6} "
                        f"{r['n']:>4}m  ", style="dim")
             out.append(f"{r['title'][:70]}\n")
+        extra = row["sessions"] - len(shown)
+        if extra > 0:
+            out.append(f"\n… and {extra} more session(s) — enter to view all\n",
+                       style="dim")
         return out
 
     def _preview_session(self, row: dict) -> Text:
-        all_messages = sessions.messages(self.db, row["session"])
+        all_messages = sessions.preview_messages(self.db, row["session"])
         collapsed_end = self._initial_prompt_end(all_messages)
         is_expanded = row["session"] in self.expanded_initial_prompts
         title = row["title"]
-        # The default title is the first user message. Do not let that one line
-        # defeat the collapse, while preserving explicit retrace/CLI names.
+        # Do not let a collapsed default title defeat the collapse, while
+        # preserving explicit retrace labels and CLI-set names.
         if collapsed_end is not None and not is_expanded \
-                and title == query.clean_title(all_messages[0][3]):
-            title = "(initial prompt collapsed)"
+                and not row.get("label") and not row.get("cli_name"):
+            collapsed_titles = {
+                query.clean_title(m[3]) for m in all_messages[:collapsed_end]
+            }
+            if title in collapsed_titles:
+                title = "(initial prompt collapsed)"
         out = Text()
         out.append(f"{title}\n", style="bold")
         out.append(f"{row['source']}  {row['session']}\n{row['project'] or '-'}\n"
                    f"{(row['first'] or '')[:19]} .. {(row['last'] or '')[:19]}  "
-                   f"{row['n']} messages\n\n", style="dim")
-        if collapsed_end is not None and not is_expanded:
-            collapsed_chars = sum(len(message[3] or "")
-                                  for message in all_messages[:collapsed_end])
-            out.append(f"{collapsed_end} initial messages collapsed · "
+                   f"{row['n']} messages\n", style="dim")
+        if row.get("path") and not os.path.exists(row["path"]):
+            out.append("(transcript file no longer on disk)\n", style="dim yellow")
+        out.append("\n")
+
+        if is_expanded:
+            out.append("showing raw session · alt+e to collapse\n\n", style="dim")
+            shown = 0
+            for role, ts, _line, text, orig_len in all_messages[:12]:
+                style = message_style(role)
+                out.append(f"{role} ", style=f"bold {style}")
+                out.append(f"{(ts or '')[:19]}\n", style="dim")
+                body = (text or "").strip()
+                out.append(body[:1200], style=style)
+                extra_chars = max(0, (orig_len or len(body)) - 1200)
+                if extra_chars > 0:
+                    out.append(f" … (+{extra_chars:,} chars)", style="dim")
+                out.append("\n\n")
+                shown += 1
+            remaining = row["n"] - shown
+            if remaining > 0:
+                out.append(
+                    f"… {remaining} more message(s) · ctrl+s to read all in $PAGER\n",
+                    style="dim",
+                )
+            return out
+
+        if collapsed_end is not None:
+            collapsed_chars = sum(
+                (m[4] if len(m) > 4 else len(m[3] or ""))
+                for m in all_messages[:collapsed_end]
+            )
+            noun = "message" if collapsed_end == 1 else "messages"
+            out.append(f"{collapsed_end} initial {noun} collapsed · "
                        f"{collapsed_chars:,} chars · alt+e to expand\n\n", style="dim")
-        messages = all_messages if is_expanded or collapsed_end is None \
-            else all_messages[collapsed_end:]
-        for role, ts, _line, text in messages[:12]:
+
+        tail = all_messages if collapsed_end is None else all_messages[collapsed_end:]
+        visible: list[tuple] = []
+        hidden_mid = 0
+        for msg in tail:
+            role, ts, _line, text, orig_len = msg
+            if query.is_wrapper_message(role, text):
+                hidden_mid += 1
+                continue
+            cleaned = query.strip_injected_tags(text)
+            if not cleaned:
+                hidden_mid += 1
+                continue
+            visible.append((role, ts, cleaned, orig_len, text))
+            if len(visible) >= 12:
+                break
+
+        for role, ts, cleaned, orig_len, raw_text in visible:
             style = message_style(role)
             out.append(f"{role} ", style=f"bold {style}")
             out.append(f"{(ts or '')[:19]}\n", style="dim")
-            out.append(text[:1200].strip() + "\n\n", style=style)
+            body = cleaned.strip()
+            out.append(body[:1200], style=style)
+            # Account for truncation in SQL (orig_len > len(raw_text)) too.
+            approx_len = len(body) + max(0, (orig_len or 0) - len(raw_text or ""))
+            extra_chars = approx_len - 1200
+            if extra_chars > 0:
+                out.append(f" … (+{extra_chars:,} chars)", style="dim")
+            out.append("\n\n")
+
+        notes = []
+        if hidden_mid:
+            noun = "message" if hidden_mid == 1 else "messages"
+            notes.append(f"{hidden_mid} system/wrapper {noun} hidden · alt+e to show raw")
+        accounted = (collapsed_end or 0) + hidden_mid + len(visible)
+        remaining = row["n"] - accounted
+        if remaining > 0:
+            notes.append(f"… {remaining} more message(s) · ctrl+s to read all in $PAGER")
+        if notes:
+            out.append("\n".join(notes) + "\n", style="dim")
         return out
 
     @staticmethod
     def _initial_prompt_end(messages: list[tuple]) -> int | None:
-        """Return the bootstrap prefix ending before the first real request.
+        """Return the setup prefix ending before the first real conversation turn.
 
-        Collapsing later long requests would conceal the conversation's useful
-        work. Restricting this to the first substantive user turn also avoids
-        trying to recognise fragile, CLI-specific skill or agent wrapper formats.
-        Once that turn is known to be bootstrap, hide its setup response(s) as well:
-        the next substantive user turn is where someone resumes reading.
+        Collapses:
+        1. Leading harness/wrapper turns (``developer``, ``<system-reminder>``,
+           ``<environment_context>``, ``<permissions instructions>``, etc.),
+           even when the user's first real prompt is short.
+        2. Known bootstrap preambles (skill prompts, AGENTS.md wrappers, Codex
+           agent history handoffs, continuation summaries) together with their
+           immediate setup reply(s).
+        3. An oversized (>= 2,000 char) first user prompt — collapsing only the
+           prompt itself unless followed by a known bootstrap handoff, so a
+           genuine long question does not hide the assistant's real reply.
         """
+        first_real = None
         bootstrap_at = None
-        for i, (role, _ts, _line, text) in enumerate(messages):
-            if str(role).split("/", 1)[0] != "user" or not query.clean_title(text):
+        for i, msg in enumerate(messages):
+            role, text = msg[0], msg[3]
+            if query.is_wrapper_message(role, text):
                 continue
+            if first_real is None:
+                first_real = i
+            if str(role).split("/", 1)[0] != "user" or not query.clean_title(text):
+                break
             if query.is_initial_bootstrap_text(text):
                 bootstrap_at = i
             break
+
         if bootstrap_at is None:
+            if first_real is not None and first_real > 0:
+                return first_real
+            if first_real is None and messages:
+                return len(messages)
             return None
+
+        first_is_known = query.is_known_bootstrap_preamble(messages[bootstrap_at][3])
         last_bootstrap = bootstrap_at
-        for i, (later_role, _ts, _line, later_text) in enumerate(
-                messages[bootstrap_at + 1:], bootstrap_at + 1):
+        next_real_user = None
+        for i, msg in enumerate(messages[bootstrap_at + 1:], bootstrap_at + 1):
+            later_role, later_text = msg[0], msg[3]
+            if query.is_wrapper_message(later_role, later_text):
+                continue
             if str(later_role).split("/", 1)[0] != "user" \
                     or not query.clean_title(later_text):
                 continue
             if query.is_known_bootstrap_preamble(later_text):
                 last_bootstrap = i
                 continue
-            return i
+            next_real_user = i
+            break
+
+        if next_real_user is not None:
+            if first_is_known or last_bootstrap > bootstrap_at:
+                return next_real_user
+            return bootstrap_at + 1
         # Repeated injected handoffs are one setup section, not a conversation.
         return len(messages) if last_bootstrap > bootstrap_at else bootstrap_at + 1
 
@@ -554,14 +743,37 @@ class RetraceApp(App):
         out = Text()
         if head is None:
             return out
+        is_expanded = head["session"] in self.expanded_initial_prompts
+        terms = query.query_terms(self.query_text)
         out.append(f"{head['source']}  {head['session']}\n", style="bold")
         out.append(f"{head['project']}\n{head['path']}:{head['line']}\n\n", style="dim")
+        hidden = 0
         for role, ts, line, text in ctx:
-            marker = ">>> " if line == head["line"] else "    "
+            is_hit = line == head["line"]
+            if not is_hit and not is_expanded and query.is_wrapper_message(role, text):
+                hidden += 1
+                continue
+            body = text if is_expanded else (query.strip_injected_tags(text) or text)
+            if is_hit and not is_expanded and terms:
+                low_clean = body.lower()
+                if not any(t.lower() in low_clean for t in terms):
+                    body = text          # keep raw if the hit itself was inside a tag
+            marker = ">>> " if is_hit else "    "
             style = message_style(role)
             out.append(marker + str(role), style=f"bold {style}")
             out.append(f" {(ts or '')[:19]}\n", style="dim")
-            out.append(text[:2500].strip() + "\n\n", style=style)
+            trimmed = body.strip()
+            snippet_text = trimmed[:2500]
+            if terms:
+                out.append_text(_stylize_terms(snippet_text, terms, base_style=style))
+            else:
+                out.append(snippet_text, style=style)
+            if len(trimmed) > 2500:
+                out.append(f" … (+{len(trimmed) - 2500:,} chars)", style="dim")
+            out.append("\n\n")
+        if hidden:
+            out.append(f"{hidden} system/wrapper neighbor(s) hidden · alt+e to show raw\n",
+                       style="dim")
         return out
 
     # ----------------------------------------------------------------- actions
@@ -587,9 +799,9 @@ class RetraceApp(App):
         self.exit(("resume", r))
 
     def action_actions(self) -> None:
+        row = self.current()
         r = self.current_session()
-        if r is None:
-            row = self.current()
+        if r is None or row is None:
             if row is not None and row["kind"] == "project":
                 self.notify("a folder has no actions: enter opens it")
             return
@@ -599,7 +811,7 @@ class RetraceApp(App):
             if action:
                 self.call_after_refresh(self.run_action, action)
 
-        self.push_screen(ActionMenu(r), done)
+        self.push_screen(ActionMenu(r, row_kind=row["kind"]), done)
 
     def action_print_message(self) -> None:
         row = self.current()
@@ -646,6 +858,7 @@ class RetraceApp(App):
         r = self.current_session()
         if r is None:
             return
+        keep_key = self._current_key()
 
         def done(name: str | None) -> None:
             if name is None:
@@ -656,7 +869,7 @@ class RetraceApp(App):
             else:
                 sessions.clear_label(self.db, r["session"])
                 self.notify("label cleared")
-            self.refresh_rows()
+            self.refresh_rows(keep_key=keep_key)
 
         self.push_screen(RenameSession(r, sessions.get_label(self.db, r["session"])),
                          done)
@@ -666,6 +879,7 @@ class RetraceApp(App):
         if r is None:
             return
         paths = sessions.session_paths(self.db, r["session"])
+        keep_row = self.query_one("#table", DataTable).cursor_row
 
         def done(choice: str | None) -> None:
             if choice is None:
@@ -680,7 +894,7 @@ class RetraceApp(App):
                 + (f", deleted {gone} file(s)" if gone else ", transcript kept"),
                 severity="warning",
             )
-            self.refresh_rows()
+            self.refresh_rows(keep_row=keep_row)
 
         self.push_screen(ConfirmDelete(r, paths), done)
 
@@ -756,15 +970,25 @@ def short_project(project: str | None) -> str:
     return (project or "-").rstrip("/").split("/")[-1][:18]
 
 
-def highlight(text: str, at: int, q: str) -> Text:
-    """Bold the matched term in a list row."""
-    out = Text(text)
-    if at >= 0:
-        terms = query.query_terms(q)
-        width = max((len(t) for t in terms), default=0)
-        if width:
-            out.stylize("bold yellow", at, at + width)
+def _stylize_terms(text: str, terms: list[str], base_style: str = "") -> Text:
+    """Highlight every occurrence of every query term with its exact length."""
+    out = Text(text, style=base_style)
+    if not text or not terms:
+        return out
+    pattern = re.compile(
+        "|".join(re.escape(t) for t in sorted(set(terms), key=len, reverse=True) if t),
+        re.IGNORECASE,
+    )
+    for m in pattern.finditer(text):
+        out.stylize("bold yellow", m.start(), m.end())
     return out
+
+
+def highlight(text: str, at: int, q: str) -> Text:
+    """Bold the matched term(s) in a list row."""
+    if at < 0:
+        return Text(text)
+    return _stylize_terms(text, query.query_terms(q))
 
 
 def run_app(db: sqlite3.Connection, args) -> int:

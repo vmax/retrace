@@ -19,31 +19,85 @@ from __future__ import annotations
 import re
 import sqlite3
 
-from . import config
+from . import config, parsers
 
 #: If the query uses any of these it is FTS5 syntax and is passed through as-is.
-OPS = re.compile(r'"|\bAND\b|\bOR\b|\bNOT\b|\bNEAR\s*\(|\^|:')
+#: Only ``text:`` is a valid column in ``msgs_fts``; treating any bare ``:`` as
+#: an FTS5 operator turns URLs, ``localhost:8080``, timestamps and ``Error: x``
+#: into ``no such column`` syntax errors.
+OPS = re.compile(r'"|\bAND\b|\bOR\b|\bNOT\b|\bNEAR\s*\(|\^|\btext:')
 
 ROLE_CYCLE = ("all", "user", "assistant")
 
-# Bootstrap prompts from skills and agent launchers can be several screens long.
-# Codex can also inject this shorter handoff preamble before the conversation.
+# Bootstrap prompts from skills, compaction handoffs and agent launchers.
 BOOTSTRAP_PREAMBLES = (
     "The following is the Codex agent history",
     "Base directory for this skill:",
+    "# AGENTS.md instructions for",
+    "This session is being continued from a previous conversation",
 )
+
+# Harness-injected wrapper turns that should not clutter previews or titles.
+WRAPPER_PREFIXES = (
+    "<system-reminder>",
+    "<local-command-caveat>",
+    "<command-name>",
+    "<command-message>",
+    "<command-stdout>",
+    "<local-command-stdout>",
+    "<environment_context>",
+    "<permissions instructions>",
+    "<collaboration_mode>",
+    "<user_instructions>",
+    "<INSTRUCTIONS>",
+    "<turn_aborted>",
+    "<task-notification>",
+    "<teammate-message",
+    "Caveat:",
+    "[tool:",
+    "[result]",
+)
+
+_INJECTED_TAG_RE = re.compile(
+    r"<(?:system-reminder|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?"
+    r"(?:</(?:system-reminder|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>|\Z)",
+    re.DOTALL,
+)
+_BLANKS_RE = re.compile(r"\n{3,}")
+
+
+def strip_injected_tags(text: str | None) -> str:
+    """Remove harness-injected tags (such as ``<system-reminder>``) for display
+    and title extraction, even for rows indexed before parser stripping existed."""
+    text = text or ""
+    if "<" not in text:
+        return text
+    cleaned = parsers.strip_system_reminders(text)
+    if "<" in cleaned:
+        cleaned = _INJECTED_TAG_RE.sub("", cleaned)
+    return _BLANKS_RE.sub("\n\n", cleaned).strip()
+
+
+def is_wrapper_message(role: str | None, text: str | None) -> bool:
+    """Whether a message is CLI/harness boilerplate rather than conversation."""
+    primary = str(role or "").split("/", 1)[0]
+    if primary in ("developer", "system"):
+        return True
+    cleaned = strip_injected_tags(text).strip()
+    if not cleaned:
+        return True
+    return cleaned.startswith(WRAPPER_PREFIXES)
 
 
 def is_initial_bootstrap_text(text: str | None) -> bool:
     """Whether first-user text is preview boilerplate rather than a request."""
-    text = text or ""
-    return len(text) >= 2_000 \
-        or is_known_bootstrap_preamble(text)
+    cleaned = strip_injected_tags(text)
+    return len(cleaned) >= 2_000 or is_known_bootstrap_preamble(cleaned)
 
 
 def is_known_bootstrap_preamble(text: str | None) -> bool:
     """Known injected preambles, safe to skip repeatedly at session start."""
-    return (text or "").lstrip().startswith(BOOTSTRAP_PREAMBLES)
+    return strip_injected_tags(text).lstrip().startswith(BOOTSTRAP_PREAMBLES)
 
 
 def prep_query(q: str, prefix: bool = False) -> str:
@@ -171,7 +225,7 @@ def project_rows(
 
 def clean_title(t: str | None) -> str:
     """Reject text that is a wrapper rather than something the user typed."""
-    t = re.sub(r"\s+", " ", t or "").strip()
+    t = re.sub(r"\s+", " ", strip_injected_tags(t)).strip()
     for bad in ("<", "Caveat:", "[tool:", "[result]"):
         if t.startswith(bad):
             return ""
@@ -216,7 +270,8 @@ def session_rows(
              else "max(m.ts) DESC, max(m.id) DESC")
     lim, lparams = _limit_clause(limit)
     sql = (
-        "SELECT m.source, m.session, m.project, "
+        "SELECT m.source, m.session, "
+        "coalesce(max(CASE WHEN coalesce(m.project,'')<>'' THEN m.project END), ''), "
         # The session's own transcript, not just any file it has rows in: a Claude
         # session's subagent turns live in `<id>/subagents/*.jsonl` beside it, and
         # picking one of those loses the directory the session started in - which
@@ -268,7 +323,7 @@ def _titles(db: sqlite3.Connection, sessions: list[str]) -> tuple[dict[str, str]
     for sess, text in db.execute(
         "SELECT session, text FROM (SELECT session, text, "
         "row_number() OVER (PARTITION BY session ORDER BY id) rn FROM msgs "
-        f"WHERE role LIKE '%user%' {cond}) WHERE rn <= 6 ORDER BY session, rn",
+        f"WHERE role LIKE '%user%' {cond}) WHERE rn <= 20 ORDER BY session, rn",
         params,
     ):
         if sess in titles or sess not in want:
@@ -277,10 +332,10 @@ def _titles(db: sqlite3.Connection, sessions: list[str]) -> tuple[dict[str, str]
         if not t:
             continue
         if sess not in bootstrap_sessions:
-            if is_initial_bootstrap_text(t):
+            if is_initial_bootstrap_text(text):
                 bootstrap_sessions.add(sess)
                 continue
-        elif is_known_bootstrap_preamble(t):
+        elif is_known_bootstrap_preamble(text):
             continue
         titles[sess] = t
     # A setup-only session should not put its full preamble in the list either.
@@ -384,10 +439,84 @@ def message_feed(
     terms = query_terms(q)
     out = []
     for mid, src, sess, proj, role_, ts, path, line, body in rows:
-        piece, at = excerpt(body, terms)
+        piece, at = excerpt(strip_injected_tags(body) or body, terms)
         out.append({"id": mid, "source": src, "session": sess, "project": proj,
                     "role": role_, "ts": ts, "path": path, "line": line,
                     "excerpt": piece, "match_at": at})
+    return out
+
+
+def session_search_feed(
+    db: sqlite3.Connection,
+    q: str,
+    *,
+    source: str = "all",
+    role: str = "all",
+    project: str = "",
+    project_exact: bool = False,
+    sort: str = "new",
+    limit: int | None = FEED_LIMIT,
+) -> list[dict]:
+    """Matching sessions collapsed to one row per session with hit counts.
+
+    One chatty session matching a common word 40 times otherwise drowns out
+    every other matching session in the message feed. Grouping in SQL keeps the
+    query fast and ensures other sessions are never crowded out by FEED_LIMIT.
+    """
+    if not (q or "").strip():
+        return []
+    where = ["msgs_fts MATCH ?"]
+    params: list = [prep_query(q, prefix=True)]
+    if source in config.SOURCES:
+        where.append("m.source=?"); params.append(source)
+    if role in ("user", "assistant"):
+        where.append("m.role LIKE ?"); params.append(f"%{role}%")
+    if project and project_exact:
+        where.append("m.project=?"); params.append(project)
+    elif project:
+        where.append("m.project LIKE ?"); params.append(f"%{project}%")
+    direction = "ASC" if sort == "old" else "DESC"
+    pick = "min" if sort == "old" else "max"
+    lim, lparams = _limit_clause(limit)
+    sql = (
+        f"SELECT {pick}(m.id), m.source, m.session, "
+        f"coalesce(max(CASE WHEN coalesce(m.project,'')<>'' THEN m.project END), ''), "
+        f"count(*), {pick}(m.ts), max(l.name), max(f.cli_name) "
+        f"FROM msgs_fts JOIN msgs m ON m.id=msgs_fts.rowid "
+        f"LEFT JOIN labels l ON l.session=m.session "
+        f"LEFT JOIN files f ON f.path=m.path "
+        f"WHERE {' AND '.join(where)} "
+        f"GROUP BY m.session ORDER BY {pick}(m.ts) {direction}{lim}"
+    )
+    try:
+        grouped = db.execute(sql, params + lparams).fetchall()
+    except sqlite3.OperationalError as e:
+        raise BadQuery(str(e)) from e
+    if not grouped:
+        return []
+
+    hit_ids = [r[0] for r in grouped]
+    body_map: dict[int, tuple[str, int, str]] = {}
+    for start in range(0, len(hit_ids), _TITLE_BIND_MAX):
+        chunk = hit_ids[start:start + _TITLE_BIND_MAX]
+        marks = ",".join("?" * len(chunk))
+        for mid, path, line, body in db.execute(
+            f"SELECT id, path, line, substr(text,1,{EXCERPT_CHARS}) "
+            f"FROM msgs WHERE id IN ({marks})",
+            chunk,
+        ):
+            body_map[mid] = (path, line, body)
+    terms = query_terms(q)
+    out = []
+    for mid, src, sess, proj, hits, ts, label, cli_name in grouped:
+        path, line, body = body_map.get(mid, ("", 0, ""))
+        piece, at = excerpt(strip_injected_tags(body) or body, terms)
+        out.append({
+            "id": mid, "source": src, "session": sess, "project": proj,
+            "hits": hits, "ts": ts, "path": path, "line": line,
+            "label": label, "cli_name": cli_name,
+            "excerpt": piece, "match_at": at,
+        })
     return out
 
 

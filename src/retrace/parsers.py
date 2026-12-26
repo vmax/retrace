@@ -135,6 +135,25 @@ def _entry(role, ts, text, session, cwd, key=None) -> dict:
     }
 
 
+_SYSTEM_REMINDER_RE = re.compile(
+    r"<system-reminder>.*?(?:</system-reminder>|\Z)", re.DOTALL
+)
+_EXCESS_BLANKS_RE = re.compile(r"\n{3,}")
+
+
+def strip_system_reminders(text: str) -> str:
+    """Remove Claude Code's injected ``<system-reminder>`` blocks.
+
+    Claude Code injects these both alongside ``tool_result`` blocks (so when
+    ``include_tools=False`` they otherwise survive as standalone user messages)
+    and inside ordinary user turns. They are harness boilerplate, not user text.
+    """
+    if not text or "<system-reminder>" not in text:
+        return text
+    cleaned = _SYSTEM_REMINDER_RE.sub("", text)
+    return _EXCESS_BLANKS_RE.sub("\n\n", cleaned).strip()
+
+
 def parse_claude(obj: dict, fallback_session: str, include_tools: bool = False):
     kind = as_text(obj.get("type"), 40)
     sess = as_text(obj.get("sessionId"), 80) or fallback_session
@@ -162,7 +181,10 @@ def parse_claude(obj: dict, fallback_session: str, include_tools: bool = False):
     else:
         harvest(content, parts, include_tools)
 
-    return _entry(role, ts, "\n".join(parts), sess, cwd, uid)
+    text = "\n".join(parts)
+    if not include_tools:
+        text = strip_system_reminders(text)
+    return _entry(role, ts, text, sess, cwd, uid)
 
 
 def parse_codex(obj: dict, fallback_session: str, include_tools: bool = False):
@@ -205,8 +227,8 @@ _AGY_USER_REQ_RE = re.compile(
     r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL
 )
 _AGY_META_TAG_RE = re.compile(
-    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>.*?"
-    r"</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>",
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|MEMORY)>.*?"
+    r"</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE|MEMORY)>",
     re.DOTALL,
 )
 

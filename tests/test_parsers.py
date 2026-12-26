@@ -238,3 +238,19 @@ def test_agy_summaries_and_history_readers(env):
     )
     assert parsers.agy_history_workspaces(hist) == {"h-1": "/work/from-history"}
     assert parsers.agy_summaries(env["tmp"] / "missing.db") == {}
+
+
+def test_claude_strips_system_reminders_by_default():
+    standalone = claude_msg("user", [
+        {"type": "tool_result", "content": "secret output"},
+        {"type": "text", "text": "<system-reminder>\nboilerplate\n</system-reminder>"},
+    ])
+    assert parsers.parse_claude(standalone, "fb", include_tools=False)["text"] == ""
+    assert "<system-reminder>" in parsers.parse_claude(standalone, "fb", include_tools=True)["text"]
+
+    mixed = claude_msg("user", [
+        {"type": "text", "text": "<system-reminder>hidden</system-reminder>"},
+        {"type": "text", "text": "actual user prompt"},
+        {"type": "text", "text": "<system-reminder>more noise</system-reminder>"},
+    ])
+    assert parsers.parse_claude(mixed, "fb", include_tools=False)["text"] == "actual user prompt"

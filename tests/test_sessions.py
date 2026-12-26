@@ -84,6 +84,25 @@ def test_context_around_missing_id(indexed):
     assert sessions.context_around(indexed, 999999) == (None, [])
 
 
+def test_context_around_spans_sparse_jsonl_lines(db, env):
+    """Real transcripts have dozens of unindexed tool/event lines between turns;
+    context_around must fetch adjacent indexed messages, not raw line +-N."""
+    from retrace import indexer
+    p = env["claude"] / "-sparse" / "s.jsonl"
+    objs = [claude_msg("user", "turn one", session="sp")]
+    objs += [{"type": "system", "content": f"noise {i}"} for i in range(25)]
+    objs.append(claude_msg("assistant", "turn two needle", session="sp"))
+    objs += [{"type": "system", "content": f"noise {i}"} for i in range(25)]
+    objs.append(claude_msg("user", "turn three", session="sp"))
+    jsonl(p, objs)
+    indexer.index(db)
+
+    mid = db.execute("SELECT id FROM msgs WHERE text LIKE '%needle%'").fetchone()[0]
+    head, rows = sessions.context_around(db, mid, before=1, after=1)
+    assert head["session"] == "sp"
+    assert [r[3] for r in rows] == ["turn one", "turn two needle", "turn three"]
+
+
 def test_delete_index_only_keeps_the_file(indexed):
     r = sessions.session_by_id(indexed, "claude-sess-1")
     path = sessions.session_paths(indexed, r["session"])[0]
