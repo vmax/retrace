@@ -10,7 +10,7 @@ import os
 
 import pytest
 
-from retrace import cli, indexer, parsers, sessions, storage
+from retrace import cli, indexer, parsers, prune, sessions, storage
 from conftest import claude_msg, codex_meta, codex_msg, jsonl
 
 
@@ -82,7 +82,7 @@ def test_i02_naive_delete_is_detectably_broken(indexed):
 
 def test_i02_every_delete_path_goes_through_storage(indexed, env):
     import inspect
-    for mod in (sessions, indexer, cli):
+    for mod in (sessions, indexer, cli, prune):
         src = inspect.getsource(mod)
         for line in src.splitlines():
             s = line.strip()
@@ -125,6 +125,20 @@ def test_i03_yes_is_the_only_bypass(indexed, monkeypatch):
     path = sessions.session_paths(indexed, "claude-sess-1")[0]
     cli.main(["rm", "claude-sess-1", "-y"])
     assert not os.path.exists(path)
+
+
+def test_i03_prune_without_a_tty_aborts(db, env, monkeypatch):
+    jsonl(env["claude"] / "-tmp-j" / "j.jsonl", [
+        claude_msg("user", "no reply here", session="junk-no-reply"),
+    ])
+    indexer.index(db)
+    monkeypatch.setattr("sys.stdin.isatty", lambda: False)
+    with pytest.raises(SystemExit) as e:
+        cli.main(["prune"])
+    assert e.value.code == 1
+    assert db.execute(
+        "SELECT count(*) FROM msgs WHERE session='junk-no-reply'"
+    ).fetchone()[0] == 1
 
 
 def test_i03_ambiguous_ref_lists_candidates_and_exits_1(indexed, capsys):

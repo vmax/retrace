@@ -284,3 +284,67 @@ def test_claude_strips_system_reminders_by_default():
         {"type": "text", "text": "<system-reminder>more noise</system-reminder>"},
     ])
     assert parsers.parse_claude(mixed, "fb", include_tools=False)["text"] == "actual user prompt"
+
+
+def test_claude_system_role_excluded_by_default():
+    sys_msg = claude_msg("system", "SessionStart:startup hook success")
+    assert parsers.parse_claude(sys_msg, "fb", include_tools=False) is None
+    got = parsers.parse_claude(sys_msg, "fb", include_tools=True)
+    assert got is not None and got["role"] == "system"
+
+
+def test_codex_developer_and_boilerplate_excluded_by_default():
+    for role in ("developer", "system", "world_state", "compacted"):
+        msg = codex_msg(role, "harness instructions")
+        assert parsers.parse_codex(msg, "fb", include_tools=False) is None
+        assert parsers.parse_codex(msg, "fb", include_tools=True)["role"] == role
+
+    env_ctx = codex_msg("user", "<environment_context>\n<cwd>/w</cwd>\n</environment_context>")
+    agents_md = codex_msg("user", "# AGENTS.md instructions for /w\n\n<INSTRUCTIONS>rules</INSTRUCTIONS>")
+    assert parsers.parse_codex(env_ctx, "fb", include_tools=False) is None
+    assert parsers.parse_codex(agents_md, "fb", include_tools=False) is None
+    assert parsers.parse_codex(env_ctx, "fb", include_tools=True) is not None
+    assert parsers.parse_codex(agents_md, "fb", include_tools=True) is not None
+
+
+def test_codex_session_source_classifies_guardian_and_subagents(env):
+    p_guard1 = env["codex"] / "g1.jsonl"
+    jsonl(p_guard1, [{
+        "type": "session_meta",
+        "payload": {
+            "id": "g1",
+            "source": {"subagent": {"other": "guardian"}},
+            "thread_source": "subagent",
+            # Real Codex session_meta embeds a >10KB instructions prompt on line 1.
+            "base_instructions": {"text": "x" * 20_000},
+        },
+    }])
+    assert parsers.codex_session_source(p_guard1) == {
+        "is_guardian": True, "is_subagent": True, "subagent_kind": "guardian"
+    }
+
+    p_guard2 = env["codex"] / "g2.jsonl"
+    jsonl(p_guard2, [{
+        "type": "session_meta",
+        "payload": {"id": "g2", "source": {"subagent": {"other": "guardian"}},
+                    "thread_source": "guardian_review"},
+    }])
+    assert parsers.codex_session_source(p_guard2)["is_guardian"] is True
+
+    p_spawn = env["codex"] / "sp.jsonl"
+    jsonl(p_spawn, [{
+        "type": "session_meta",
+        "payload": {"id": "sp", "source": {"subagent": {"thread_spawn": {"depth": 1}}},
+                    "thread_source": "subagent"},
+    }])
+    assert parsers.codex_session_source(p_spawn) == {
+        "is_guardian": False, "is_subagent": True, "subagent_kind": "thread_spawn"
+    }
+
+    p_cli = env["codex"] / "cli.jsonl"
+    jsonl(p_cli, [codex_meta(sid="normal")])
+    assert parsers.codex_session_source(p_cli) == {
+        "is_guardian": False, "is_subagent": False, "subagent_kind": None
+    }
+
+    assert parsers.codex_session_source(env["codex"] / "missing.jsonl")["is_guardian"] is False

@@ -171,6 +171,10 @@ def parse_claude(obj: dict, fallback_session: str, include_tools: bool = False):
     if not isinstance(msg, dict):
         return None
     role = as_text(msg.get("role"), 40) or kind or "?"
+    if not include_tools and role.split("/", 1)[0] == "system":
+        # Harness-injected system messages (SessionStart hooks, environment
+        # dumps) are not conversation turns; excluded by default (rule 10).
+        return None
     if obj.get("isSidechain"):
         role = f"{role}/sub"          # subagent turns are still user/assistant turns
 
@@ -185,6 +189,18 @@ def parse_claude(obj: dict, fallback_session: str, include_tools: bool = False):
     if not include_tools:
         text = strip_system_reminders(text)
     return _entry(role, ts, text, sess, cwd, uid)
+
+
+#: Codex roles that carry harness/sandbox instructions or internal state rather
+#: than conversation turns. Excluded by default (AGENTS.md rule 10).
+_CODEX_NOISE_ROLES = frozenset({"developer", "system", "world_state", "compacted"})
+
+#: Standalone boilerplate blocks Codex injects as ``role: "user"`` messages at
+#: session start (never combined with real user prompts).
+_CODEX_USER_BOILERPLATE = (
+    "<environment_context>",
+    "# AGENTS.md instructions for",
+)
 
 
 def parse_codex(obj: dict, fallback_session: str, include_tools: bool = False):
@@ -209,6 +225,8 @@ def parse_codex(obj: dict, fallback_session: str, include_tools: bool = False):
         return None
 
     role = as_text(payload.get("role"), 40) or ptype or otype or "?"
+    if not include_tools and role.split("/", 1)[0] in _CODEX_NOISE_ROLES:
+        return None
     uid = as_text(payload.get("id") or obj.get("id"), 80)
 
     parts: list[str] = []
@@ -220,7 +238,15 @@ def parse_codex(obj: dict, fallback_session: str, include_tools: bool = False):
     else:
         harvest(payload, parts, include_tools)
 
-    return _entry(role, ts, "\n".join(parts), fallback_session, cwd, uid)
+    text = "\n".join(parts)
+    if (
+        not include_tools
+        and role.split("/", 1)[0] == "user"
+        and text.lstrip().startswith(_CODEX_USER_BOILERPLATE)
+    ):
+        return None
+
+    return _entry(role, ts, text, fallback_session, cwd, uid)
 
 
 _AGY_USER_REQ_RE = re.compile(
@@ -452,6 +478,68 @@ def codex_sid(blob: bytes, stem: str) -> str | None:
             return sid
     m = UUID_RE.search(stem)
     return m.group(1) if m else None
+
+
+def codex_session_source(path: Path, max_line_bytes: int = PRESCAN_BYTES) -> dict:
+    """Classify a Codex transcript from its ``session_meta`` header.
+
+    Returns ``{"is_guardian": bool, "is_subagent": bool, "subagent_kind": str | None}``.
+    Codex writes its internal safety-review sub-sessions (``guardian``) into
+    the same ``~/.codex/sessions`` tree as real user sessions, tagged via
+    ``source.subagent.other == "guardian"`` or ``thread_source == "guardian_review"``.
+    Reads line-by-line up to ``max_line_bytes`` because ``session_meta`` embeds
+    Codex's full ``instructions`` prompt (often 10–30KB on line 1).
+    """
+    out = {"is_guardian": False, "is_subagent": False, "subagent_kind": None}
+    try:
+        with path.open("rb") as f:
+            lines = []
+            for _ in range(10):
+                raw = f.readline(max_line_bytes)
+                if not raw:
+                    break
+                lines.append(raw)
+    except OSError:
+        return out
+    for raw in lines:
+        if b"session_meta" not in raw:
+            continue
+        try:
+            obj = json.loads(raw.decode("utf-8", "replace"))
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
+        tsrc = payload.get("thread_source")
+        src = payload.get("source")
+        if tsrc == "guardian_review":
+            out["is_guardian"] = True
+            out["is_subagent"] = True
+            out["subagent_kind"] = "guardian"
+            return out
+        if isinstance(src, dict) and "subagent" in src:
+            out["is_subagent"] = True
+            sub = src.get("subagent")
+            if isinstance(sub, str):
+                out["subagent_kind"] = sub
+                if sub == "guardian":
+                    out["is_guardian"] = True
+            elif isinstance(sub, dict):
+                other = sub.get("other")
+                if isinstance(other, str):
+                    out["subagent_kind"] = other
+                    if other == "guardian":
+                        out["is_guardian"] = True
+                elif "thread_spawn" in sub:
+                    out["subagent_kind"] = "thread_spawn"
+            return out
+        if tsrc == "subagent":
+            out["is_subagent"] = True
+            out["subagent_kind"] = "subagent"
+            return out
+        return out
+    return out
 
 
 def _unjson(raw: bytes) -> str | None:

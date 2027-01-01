@@ -13,7 +13,7 @@ import os
 import sqlite3
 import sys
 
-from . import __version__, actions, config, indexer, query, render, sessions, storage
+from . import __version__, actions, config, indexer, prune, query, render, sessions, storage
 
 
 def _die(msg: str, code: int = 1):
@@ -70,6 +70,8 @@ def cmd_index(args):
     total = db.execute("SELECT count(*) FROM msgs").fetchone()[0]
     if rep.rebuilt:
         print("--include-tools changed, so the index was rebuilt", file=sys.stderr)
+    if getattr(args, "vacuum", False):
+        storage.vacuum(db)
     print(f"scanned {rep.scanned} transcripts, +{rep.added} messages, "
           f"{total} indexed -> {config.db_path()}")
     if rep.named:
@@ -272,6 +274,111 @@ def cmd_excluded(args):
         print(f"{(ts or '')[:19]}  {sess}\n  {path}")
 
 
+def cmd_prune(args):
+    pal = render.palette(args.no_color)
+    db = _open(args)
+
+    selected: list[str] = []
+    if args.all:
+        selected = list(prune.ALL_REASONS)
+    else:
+        for flag_name, reason in (
+            ("empty", "empty"),
+            ("no_reply", "no-reply"),
+            ("aborted", "aborted"),
+            ("trivial", "trivial"),
+            ("subagents", "subagent"),
+        ):
+            if getattr(args, flag_name, False):
+                selected.append(reason)
+
+    try:
+        candidates = prune.find_candidates(
+            db,
+            reasons=selected or None,
+            source=args.source,
+            project=args.project,
+            max_msgs=args.max_msgs,
+            max_chars=args.max_chars,
+            max_user_turns=args.max_user_turns,
+            match_patterns=args.match or None,
+            older_than_days=args.older_than,
+            include_labelled=args.include_labelled,
+        )
+    except Exception as e:
+        _die(f"bad prune filter: {e}")
+
+    if not candidates:
+        print(f"nothing to prune{_scoped(args)}")
+        return
+
+    by_reason: dict[str, int] = {}
+    total_msgs = 0
+    for c in candidates:
+        r = c["row"]
+        total_msgs += r["n"]
+        for rsn in c["reasons"]:
+            by_reason[rsn] = by_reason.get(rsn, 0) + 1
+        title = (r["title"] or "(no user text)").replace("\n", " ")[:72]
+        tag = ",".join(c["reasons"])
+        print(
+            f"  {r['source']:6s} {(r['last'] or '')[:10]:10s} "
+            f"{c['real_user']:>2}u/{c['real_asst']:<2}a "
+            f"{pal.dim}[{tag}]{pal.off}  {r['session'][:12]}  {title}"
+        )
+
+    breakdown = ", ".join(f"{k}: {v}" for k, v in sorted(by_reason.items()))
+    print(
+        f"\n{pal.bold}{len(candidates)} session(s), {total_msgs} indexed messages"
+        f"{pal.off}  {pal.dim}({breakdown}){pal.off}",
+        file=sys.stderr,
+    )
+
+    if args.dry_run:
+        mode = "deleted from disk" if args.purge else "dropped from the index"
+        print(f"dry run: {len(candidates)} session(s) would be {mode}")
+        return
+
+    if args.purge:
+        print(
+            f"{pal.bold}This deletes transcripts for {len(candidates)} session(s) "
+            f"from disk. It is the only copy.{pal.off}",
+            file=sys.stderr,
+        )
+
+    if not args.yes:
+        verb = (
+            f"delete {len(candidates)} session(s) from disk"
+            if args.purge
+            else f"drop {len(candidates)} session(s) from the index"
+        )
+        # Fails closed: no tty means abort, never proceed (AGENTS.md rule 3).
+        if not sys.stdin.isatty():
+            _die("aborted: no tty to confirm on (use -y to skip confirmation)")
+        try:
+            if input(f"{verb}? [y/N] ").strip().lower() not in ("y", "yes"):
+                _die("aborted")
+        except (EOFError, KeyboardInterrupt):
+            _die("aborted")
+
+    res = prune.prune_sessions(db, candidates, purge=args.purge)
+    for e in res["errors"]:
+        print(f"  could not remove {e}", file=sys.stderr)
+    if args.vacuum:
+        storage.vacuum(db)
+    if args.purge:
+        print(
+            f"pruned {res['sessions']} session(s): deleted {res['files']} "
+            f"transcript(s), {res['messages']} messages dropped from the index"
+        )
+    else:
+        print(
+            f"pruned {res['sessions']} session(s): {res['messages']} messages "
+            f"dropped from the index; transcripts left on disk\n"
+            f"{pal.dim}undo any session with: retrace restore <id>{pal.off}"
+        )
+
+
 def cmd_summarize(args):
     pal = render.palette(args.no_color)
     db = _open(args)
@@ -345,6 +452,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--include-tools", action="store_true",
                    help="also index tool calls and results (bigger index, and it "
                         "will contain any secret a tool ever printed)")
+    p.add_argument("--vacuum", action="store_true",
+                   help="run SQLite VACUUM after indexing to reclaim disk space")
     p.set_defaults(fn=cmd_index)
 
     for name in ("search", "s"):
@@ -418,6 +527,47 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("excluded", help="list sessions dropped from the index")
     p.set_defaults(fn=cmd_excluded)
+
+    p = sub.add_parser(
+        "prune",
+        help="drop junk sessions from the index (or from disk with --purge)",
+    )
+    p.add_argument("-n", "--dry-run", action="store_true",
+                   help="list matching sessions without changing anything")
+    p.add_argument("--purge", action="store_true",
+                   help="also delete matching transcripts from disk "
+                        "(default keeps files and marks them excluded)")
+    p.add_argument("-y", "--yes", action="store_true", help="skip the confirmation")
+    p.add_argument("--vacuum", action="store_true",
+                   help="run SQLite VACUUM after pruning")
+    p.add_argument("--all", action="store_true",
+                   help="enable every junk category (empty, no-reply, aborted, "
+                        "trivial, subagents)")
+    p.add_argument("--empty", action="store_true",
+                   help="sessions with no real user or assistant text")
+    p.add_argument("--no-reply", action="store_true",
+                   help="sessions with user prompt(s) but no assistant reply")
+    p.add_argument("--aborted", action="store_true",
+                   help="single-prompt sessions aborted or failed on spend/rate limit")
+    p.add_argument("--trivial", action="store_true",
+                   help="tiny 1-turn greetings, typos, or smoke tests")
+    p.add_argument("--subagents", action="store_true",
+                   help="standalone subagent / Codex guardian sessions")
+    p.add_argument("--max-msgs", type=int, metavar="N",
+                   help="match sessions with at most N real user+assistant messages")
+    p.add_argument("--max-chars", type=int, metavar="N",
+                   help="match sessions with at most N chars of real text")
+    p.add_argument("--max-user-turns", type=int, metavar="N",
+                   help="only match sessions with at most N real user prompts")
+    p.add_argument("--match", action="append", metavar="REGEX",
+                   help="match sessions whose first real user prompt matches REGEX "
+                        "(repeatable)")
+    p.add_argument("--older-than", type=int, metavar="DAYS",
+                   help="only consider sessions whose last activity is older than DAYS")
+    p.add_argument("--include-labelled", action="store_true",
+                   help="also consider sessions labelled with `retrace name`")
+    add_filters(p)
+    p.set_defaults(fn=cmd_prune)
 
     p = sub.add_parser("summarize", aliases=["sum"],
                        help="summarise a session with claude/codex/agy")

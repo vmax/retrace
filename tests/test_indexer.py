@@ -432,3 +432,54 @@ def test_agy_root_env_accepts_pathsep_list(db, env, monkeypatch):
     rep = indexer.index(db)
     assert rep.scanned == 2
     assert {r["session"] for r in query.session_rows(db)} == {"c1", "c2"}
+
+
+def test_codex_guardian_skipped_by_default_and_not_reopened(db, env, monkeypatch):
+    """Codex guardian safety-review sub-sessions are skipped when
+    include_tools=False and stamped in `files` so no-op passes do not reopen
+    them on every query."""
+    gpath = env["codex"] / "2026" / "06" / "21" / "rollout-guardian.jsonl"
+    jsonl(gpath, [
+        {
+            "timestamp": "2026-06-21T10:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "guardian-1",
+                "cwd": "/work/app",
+                "source": {"subagent": {"other": "guardian"}},
+                "thread_source": "guardian_review",
+            },
+        },
+        codex_msg("user", "The following is the Codex agent history..."),
+        codex_msg("assistant", '{"outcome":"allow"}'),
+    ])
+    npath = env["codex"] / "2026" / "06" / "21" / "rollout-normal.jsonl"
+    jsonl(npath, [
+        codex_meta(sid="normal-1", cwd="/work/app"),
+        codex_msg("user", "real task"),
+        codex_msg("assistant", "real answer"),
+    ])
+
+    rep = indexer.index(db, include_tools=False)
+    assert rep.added == 2
+    assert {r["session"] for r in query.session_rows(db)} == {"normal-1"}
+
+    # Second pass must not reopen the untouched guardian file.
+    opened = []
+    real_open = pathlib.Path.open
+
+    def spy(self, *a, **kw):
+        opened.append(str(self))
+        return real_open(self, *a, **kw)
+
+    monkeypatch.setattr("pathlib.Path.open", spy)
+    rep2 = indexer.index(db, include_tools=False)
+    assert rep2.added == 0
+    assert [p for p in opened if p.endswith("rollout-guardian.jsonl")] == []
+
+    # Opting into --include-tools rebuilds and includes the guardian transcript.
+    monkeypatch.setattr("pathlib.Path.open", real_open)
+    rep3 = indexer.index(db, include_tools=True)
+    assert rep3.rebuilt is True
+    assert {"normal-1", "guardian-1"} <= {r["session"] for r in query.session_rows(db)}
+    assert storage.fts_integrity_ok(db)

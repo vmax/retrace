@@ -25,7 +25,7 @@ def test_cli_half_does_not_import_textual():
     """Importing Textual costs 300-500ms; `retrace s foo` may not pay it."""
     code = (
         "import sys;"
-        "from retrace import cli, query, indexer, sessions, actions, storage, render;"
+        "from retrace import cli, query, indexer, prune, sessions, actions, storage, render;"
         "print([m for m in sys.modules if m.split('.')[0] in "
         "('textual','rich','markdown_it','pygments')])"
     )
@@ -337,3 +337,139 @@ def test_cli_agy_source_filter_and_summarize(indexed, env, stubs, capsys):
     stubs.install("agy", "sys.stdout.write('summarised by agy')")
     cli.main(["sum", cid, "--with", "agy"])
     assert "summarised by agy" in capsys.readouterr().out
+
+
+def test_prune_categories_dry_run_index_only_purge_and_filters(db, env, capsys):
+    from retrace import indexer, storage
+    from conftest import (
+        agy_assistant,
+        agy_summaries_db,
+        agy_transcript_path,
+        claude_msg,
+        codex_meta,
+        codex_msg,
+        jsonl,
+    )
+
+    cdir = env["claude"] / "-work-app"
+    # 1. Empty wrapper-only session
+    jsonl(cdir / "empty.jsonl", [
+        claude_msg("user", "<local-command-caveat>local</local-command-caveat>",
+                   session="s-empty", ts="2026-05-01T10:00:00Z", cwd="/work/app"),
+        claude_msg("user", "<command-name>/recap</command-name>",
+                   session="s-empty", ts="2026-05-01T10:00:01Z", cwd="/work/app"),
+    ])
+    # 2. First prompt, no assistant reply
+    jsonl(cdir / "noreply.jsonl", [
+        claude_msg("user", "fix the deploy",
+                   session="s-noreply", ts="2026-05-02T10:00:00Z", cwd="/work/app"),
+    ])
+    # 3. Aborted on first turn
+    jsonl(cdir / "aborted.jsonl", [
+        claude_msg("user", "rewrite the module",
+                   session="s-aborted", ts="2026-05-03T10:00:00Z", cwd="/work/app"),
+        claude_msg("assistant", "Checking the files...",
+                   session="s-aborted", ts="2026-05-03T10:00:02Z", cwd="/work/app"),
+        claude_msg("user", "[Request interrupted by user]",
+                   session="s-aborted", ts="2026-05-03T10:00:03Z", cwd="/work/app"),
+    ])
+    # 4. Trivial ping
+    jsonl(cdir / "trivial.jsonl", [
+        claude_msg("user", "hi",
+                   session="s-trivial", ts="2026-05-04T10:00:00Z", cwd="/work/app"),
+        claude_msg("assistant", "Hi! What would you like to work on?",
+                   session="s-trivial", ts="2026-05-04T10:00:01Z", cwd="/work/app"),
+    ])
+    # 5. Skill slash command with real assistant work -> MUST NOT be pruned!
+    jsonl(cdir / "skill.jsonl", [
+        claude_msg("user", "<command-name>/support</command-name>",
+                   session="s-skill", ts="2026-05-05T10:00:00Z", cwd="/work/app"),
+        claude_msg("assistant", "Investigated the ticket and fixed the root cause in billing.",
+                   session="s-skill", ts="2026-05-05T10:00:10Z", cwd="/work/app"),
+    ])
+    # 6. Normal real session -> MUST NOT be pruned!
+    jsonl(cdir / "real.jsonl", [
+        claude_msg("user", "debug haproxy 502 errors",
+                   session="s-real", ts="2026-05-06T10:00:00Z", cwd="/work/app"),
+        claude_msg("assistant", "Let's inspect the backend health checks and timeouts in haproxy.cfg.",
+                   session="s-real", ts="2026-05-06T10:00:10Z", cwd="/work/app"),
+    ])
+    # 7. Labelled empty session -> protected by default unless --include-labelled
+    jsonl(cdir / "labelled.jsonl", [
+        claude_msg("user", "kept prompt",
+                   session="s-labelled", ts="2026-05-07T10:00:00Z", cwd="/work/app"),
+    ])
+    # 8. Codex thread_spawn subagent
+    jsonl(env["codex"] / "2026" / "05" / "08" / "rollout-sub.jsonl", [
+        {
+            "timestamp": "2026-05-08T10:00:00Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "codex-sub-1",
+                "cwd": "/work/other",
+                "source": {"subagent": {"thread_spawn": {"depth": 1}}},
+                "thread_source": "subagent",
+            },
+        },
+        codex_msg("user", "audit subdir"),
+        codex_msg("assistant", "audit complete with detailed findings " * 20),
+    ])
+    # 9. AGY subagent-only session
+    agy_sub = "99999999-aaaa-bbbb-cccc-000000000001"
+    jsonl(agy_transcript_path(env["agy"], agy_sub), [
+        agy_assistant("subagent audit output", step=0, ts="2026-05-09T10:00:00Z"),
+    ])
+    agy_summaries_db(env["agy"], [(agy_sub, "", '["file:///work/app"]', "parent-1")])
+    # 10. Recurring micro-utility session (matched via --match + --max-user-turns)
+    jsonl(cdir / "util.jsonl", [
+        claude_msg("user", "show today",
+                   session="s-util", ts="2026-05-10T10:00:00Z", cwd="/work/app"),
+        claude_msg("assistant", "Here are your tasks for today:\n" + ("- task\n" * 40),
+                   session="s-util", ts="2026-05-10T10:00:05Z", cwd="/work/app"),
+    ])
+
+    indexer.index(db)
+    sessions.set_label(db, "s-labelled", "do not touch")
+
+    # Dry run with default categories (empty, no-reply, aborted, trivial)
+    cli.main(["prune", "--dry-run"])
+    out = capsys.readouterr().out
+    for sid in ("s-empty", "s-noreply", "s-aborted", "s-trivial"):
+        assert sid in out
+    for keep in ("s-skill", "s-real", "s-labelled", "codex-sub-1", agy_sub[:12], "s-util"):
+        assert keep not in out
+    # Dry run modified nothing
+    assert db.execute("SELECT count(DISTINCT session) FROM msgs").fetchone()[0] == 10
+
+    # Source filter is honoured (Rule 8)
+    cli.main(["prune", "--all", "--source", "codex", "--dry-run"])
+    out = capsys.readouterr().out
+    assert "codex-sub-1" in out and "s-empty" not in out
+
+    # Custom regex + max-user-turns
+    cli.main(["prune", "--match", "^show today$", "--max-user-turns", "1", "-y"])
+    out = capsys.readouterr().out
+    assert "pruned 1 session(s)" in out
+    assert db.execute("SELECT count(*) FROM msgs WHERE session='s-util'").fetchone()[0] == 0
+    assert (cdir / "util.jsonl").exists()  # index-only by default!
+
+    # Prune --all (index-only + vacuum) drops the 4 core junk + 2 subagents
+    cli.main(["prune", "--all", "-y", "--vacuum"])
+    out = capsys.readouterr().out
+    assert "pruned 6 session(s)" in out
+    remaining = {r[0] for r in db.execute("SELECT DISTINCT session FROM msgs")}
+    assert remaining == {"s-skill", "s-real", "s-labelled"}
+
+    # Restore brings an index-only pruned session back
+    cli.main(["restore", "s-noreply"])
+    assert db.execute("SELECT count(*) FROM msgs WHERE session='s-noreply'").fetchone()[0] == 1
+
+    # --purge actually deletes the transcript from disk
+    cli.main(["prune", "--no-reply", "--purge", "-y"])
+    assert not (cdir / "noreply.jsonl").exists()
+
+    # --include-labelled allows pruning a labelled session
+    cli.main(["prune", "--no-reply", "--include-labelled", "--dry-run"])
+    assert "s-labelled" in capsys.readouterr().out
+
+    assert storage.fts_integrity_ok(db)

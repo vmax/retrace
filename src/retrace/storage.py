@@ -89,6 +89,12 @@ def drop_content(db: sqlite3.Connection) -> None:
     db.commit()
 
 
+def vacuum(db: sqlite3.Connection) -> None:
+    """Reclaim free pages from SQLite after bulk deletes or a full rebuild."""
+    db.commit()
+    db.execute("VACUUM")
+
+
 # ------------------------------------------------------------------- meta k/v
 
 def meta_get(db: sqlite3.Connection, k: str, default: str | None = None) -> str | None:

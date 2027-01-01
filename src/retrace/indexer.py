@@ -18,6 +18,7 @@ from .parsers import (
     agy_history_workspaces,
     agy_summaries,
     codex_names,
+    codex_session_source,
     prescan,
     rename_from_text,
 )
@@ -172,6 +173,22 @@ def index(db: sqlite3.Connection, include_tools: bool = False, roots=None) -> Re
                     # carry the name forward: an append that contains no /rename
                     # must not erase the one an earlier pass found
                     meta = {"project": row[3], "sid": row[4], "cli_name": row[5]}
+            if source == "codex" and not include_tools and codex_session_source(path)["is_guardian"]:
+                # Codex guardian safety-review sub-sessions are internal
+                # approval checks, not user conversations. Still record the
+                # file's (size, mtime) in `files` so future incremental passes
+                # skip it with a single stat() instead of reopening it.
+                if row:
+                    storage.delete_messages(db, "path=?", (str(path),))
+                db.execute(
+                    "INSERT INTO files(path,size,off,mtime,project,sid,cli_name) "
+                    "VALUES(?,?,?,?,?,?,?) "
+                    "ON CONFLICT(path) DO UPDATE SET size=excluded.size, off=excluded.off, "
+                    "mtime=excluded.mtime, project=excluded.project, sid=excluded.sid, "
+                    "cli_name=excluded.cli_name",
+                    (str(path), size, size, mtime, "", None, None),
+                )
+                continue
             if meta is None or not meta.get("project"):
                 scanned = prescan(source, path)
                 if meta is not None:
